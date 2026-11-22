@@ -626,8 +626,7 @@ cc_instructions_before_start() { # $1 = name, $2 = directory, $3 = key
     cmp -s "$src" "$dst" && return 0                     # normal case: there and equal.
 
     # Baseline: has the clone's history seen this content before?
-    h="$(git -C "$root" hash-object -- "$dst" 2>/dev/null || true)"
-    if [[ -n "$h" ]] && cc_instructions_known "$root" "$key/CLAUDE.md" "$h"; then
+    if cc_instructions_known "$root" "$key/CLAUDE.md" "$dst"; then
       tmp="$dir/.CLAUDE.md.$$.tmp"
       if cp -- "$src" "$tmp" 2>/dev/null && mv -- "$tmp" "$dst" 2>/dev/null; then
         echo "[instructions] $name: CLAUDE.md caught up (the working tree held an older version from the history)." >&2
@@ -647,6 +646,14 @@ cc_instructions_before_start() { # $1 = name, $2 = directory, $3 = key
     echo "               NOTHING touched; the session starts with the state on disk." >&2
     echo "               repo:         $src" >&2
     echo "               working tree: $dst" >&2
+    # Into the start prompt as well. Until then this case went to stderr ONLY, into a starter
+    # console nobody reads -- the one path of this function that neither copies nor reaches
+    # the session. A session ran seven weeks on a stale CLAUDE.md this way, with a freshly
+    # pulled clone, and was only noticed through a failing mirror test.
+    cc_instructions_note \
+      "Your CLAUDE.md in the working tree differs from the instructions clone and matches no version in its history - either it was changed here locally, or the clone is newer and a foreign state lies here. The launcher therefore touched nothing." \
+      "compare both files, decide which one holds (ask the user if the content does not say), then bring the valid one to both places. Clone: $src - working tree: $dst" \
+      "$dst"
     return 0
   fi
 
@@ -665,17 +672,34 @@ cc_instructions_before_start() { # $1 = name, $2 = directory, $3 = key
   return 0
 }
 
-# cc_instructions_known — has this blob hash ever occurred as <path> in the clone?
+# cc_instructions_known — has the content of this file ever occurred as <path> in the clone?
 # That is the baseline: it answers "was the file in the working tree touched locally?"
 # without a stamp being maintained anywhere. Checked across ALL refs, so a clone on a
 # different branch does not wrongly report "unknown".
-cc_instructions_known() { # $1 = clone, $2 = path in the repo, $3 = blob hash
-  local root="$1" path="$2" want="$3" c have
+#
+# LINE ENDINGS DO NOT COUNT. A history can carry both forms (one machine commits CRLF, the
+# other LF), and a file that differs from a known version only in its line endings was not
+# "changed locally" -- an editor or a copy path converted it. Reproduced: an old version with
+# LF instead of CRLF fell into the "changed locally" branch and stayed. First the byte hash
+# (cheap, the normal case), then the same without CR. Nothing else is normalised on purpose:
+# whitespace or a BOM can be content, a line ending cannot.
+cc_instructions_known() { # $1 = clone, $2 = path in the repo, $3 = file in the working tree
+  local root="$1" path="$2" file="$3" c have want want_n have_n commits
+  want="$(git -C "$root" hash-object -- "$file" 2>/dev/null || true)"
+  [[ -n "$want" ]] || return 1
+  commits="$(git -C "$root" log --all --format=%H -- "$path" 2>/dev/null)"
   while IFS= read -r c; do
     [[ -n "$c" ]] || continue
     have="$(git -C "$root" rev-parse --quiet --verify "$c:$path" 2>/dev/null || true)"
     [[ "$have" == "$want" ]] && return 0
-  done < <(git -C "$root" log --all --format=%H -- "$path" 2>/dev/null)
+  done <<< "$commits"
+  want_n="$(tr -d '\r' < "$file" | git -C "$root" hash-object --stdin 2>/dev/null || true)"
+  [[ -n "$want_n" ]] || return 1
+  while IFS= read -r c; do
+    [[ -n "$c" ]] || continue
+    have_n="$(git -C "$root" show "$c:$path" 2>/dev/null | tr -d '\r' | git -C "$root" hash-object --stdin 2>/dev/null || true)"
+    [[ "$have_n" == "$want_n" ]] && return 0
+  done <<< "$commits"
   return 1
 }
 

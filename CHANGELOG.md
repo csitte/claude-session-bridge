@@ -23,6 +23,11 @@ commit it names will say why.
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
 
 ### Fixed
+- **Launcher, `instructions=`: a CLAUDE.md that matches no version of the clone's history
+  now reaches the session.** That case wrote to stderr only, so a session could start for
+  weeks on stale instructions without seeing a word. It now sets the start-prompt note like
+  the other silent cases. The history check also ignores line endings: a file that differs
+  from a known version only in CRLF/LF is caught up instead of treated as a local edit.
 - **A shell that merely mentions `watch-bridge.sh` is no longer an arm without an id.** A
   test run's `cp bridge/watch-bridge.sh …` was listed by `--status` as unattributable, and
   while it ran no stale watcher was cleaned up. Only the id-less arm form (a shell expansion

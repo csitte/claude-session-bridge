@@ -77,7 +77,9 @@ slug_of() { # $1 = directory (must exist)
 }
 
 new_bridge() { # -> path of a fresh bridge with one thread
-  local b="$TMPROOT/bridge.$RANDOM"
+  # mktemp, not $RANDOM: with 64 bridges per run a repeated number reused an earlier
+  # test's bridge, and its leftover thread failed an unrelated fold check.
+  local b; b="$(mktemp -d "$TMPROOT/bridge.XXXXXX")"
   mkdir -p "$b/threads/001-test/msgs" "$b/threads/_hidden/msgs"
   printf '%s' "$b"
 }
