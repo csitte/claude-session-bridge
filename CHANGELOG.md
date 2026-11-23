@@ -14,6 +14,11 @@ commit it names will say why.
 
 ## Unreleased
 
+### Changed
+- **`--fold` header names the age of `INDEX.md`**: `(INDEX as of 2026-11-23 08:20 UTC lists
+  120)` instead of `(INDEX lists 120)`. A count below the number of thread directories is
+  the normal case for an index regenerated earlier; without the date it read like a finding.
+
 ### Added
 - **Local delivery** (`WATCH_BRIDGE_DROP`). A `*.md` in `~/.config/session-bridge/drop/<id>/`
   wakes that session like a bridge message and moves to `delivered/`. For local services

@@ -415,6 +415,12 @@ test_watcher() {
   bash "$WATCHER" --fold app 2>/dev/null | grep -q 'WARNING.*999-missing' \
     && ok "--fold warns about an INDEX slug that has not arrived" \
     || bad "--fold warns about an INDEX slug that has not arrived"
+  # The header names the index's age, so a count below the directory count reads as "older",
+  # not as a finding.
+  touch -d '2026-01-02 03:04:00 UTC' "$b/INDEX.md"
+  local idxhead
+  idxhead="$(bash "$WATCHER" --fold app 2>/dev/null | head -1)"
+  [[ "$idxhead" == *"(INDEX as of 2026-01-02 03:04 UTC lists 2)"* ]]     && ok "--fold header names the INDEX's age with its count"     || bad "--fold header names the INDEX's age with its count" "$idxhead"
   rm -f "$b/INDEX.md"
 
   # The arming reminder is the last line — and platform-dependent by design: without a

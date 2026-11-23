@@ -75,6 +75,10 @@ invisibility as handing off to a session that is not running.
    not — every slug in it must exist under `threads/` or `_archiv/`; a missing one prints a
    `WARNING`. An index may lag, so it is used strictly as a **lower bound**: a thread once
    indexed never disappears, it only moves. Threads too new to be indexed are check 1's job.
+   The header line names the index's age from its mtime, e.g.
+   `120 threads in threads/ (INDEX as of 2026-11-23 08:20 UTC lists 120)`. A directory count
+   above that number is the normal case (threads created since the last regeneration), not a
+   finding.
 
    **Two explanations, not one.** "The sync client is still fetching" used to be asserted. The
    second explanation is the ordinary case: the protocol resolves number collisions by

@@ -654,7 +654,16 @@ fold_report() {
 
   local note="stable" idx_note=""
   [[ "$n2" != "$n1" ]] && note="UNSTABLE ($n1 -> $n2)"
-  [[ $idx_n -gt 0 ]] && idx_note=" (INDEX lists $idx_n)"
+  # With the index's age: its count is almost always below the directory count, because
+  # threads arrive after the last regeneration. Without a date that read like a finding (it
+  # sat as an open item for twelve days where this was written). Time from the mtime, not
+  # from the text, so it does not depend on what a generator writes. Without GNU `date -r`
+  # the old form stays.
+  if [[ $idx_n -gt 0 ]]; then
+    local idx_when
+    idx_when=$(date -u -r "$bridge/INDEX.md" '+%Y-%m-%d %H:%M UTC' 2>/dev/null) || idx_when=""
+    idx_note=" (INDEX${idx_when:+ as of $idx_when} lists $idx_n)"
+  fi
   echo "Bridge fold for '$me': $n2 threads in threads/$idx_note — $note."
   if [[ -n "$missing" ]]; then
     echo "WARNING: listed in INDEX, but in neither threads/ nor _archiv/: $missing"
