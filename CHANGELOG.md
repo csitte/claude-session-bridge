@@ -28,6 +28,13 @@ commit it names will say why.
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
 
 ### Fixed
+- **`link-memory.sh --git --relink` from one memory clone to another now goes through.**
+  The old clone's `.git` was swept into the file list: the dry run announced it as a move
+  and exited 0, the real run created the remote and the clone, then aborted with `.git` as
+  a conflict and advised deleting it, which through the link would have removed the old
+  clone's repository. `.git` (and, inside a clone, `.gitignore`) now stay behind; the old
+  clone is left untouched. The commit in the new memory repository names where the memory
+  came from instead of always saying "moved from the cloud folder".
 - **Launcher, `instructions=`: a CLAUDE.md that matches no version of the clone's history
   now reaches the session.** That case wrote to stderr only, so a session could start for
   weeks on stale instructions without seeing a word. It now sets the start-prompt note like
