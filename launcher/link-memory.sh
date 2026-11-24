@@ -758,6 +758,19 @@ if [[ $kind == dir || $relinking == 1 ]]; then
       # over the same folder in which the first already left its marker — without this line
       # it travels into the clone as a "memory file" and gets committed. Seen for real.
       [[ "$b" == ".last-wrap" || "$b" == .migrated-* ]] && continue
+      # If the old link points at a git clone (a move from clone to clone, e.g. for a new
+      # id), that clone's `.git` is in the list too -- `dotglob` above pulls it in. It is the
+      # OLD clone's repository, not a memory file. Without this line (measured in a
+      # throwaway setup) three things went wrong: the dry run listed `.git` under "go to the
+      # target" and exited 0; the real run created the remote and the clone, then aborted
+      # with `.git` as a "conflict", so a clone-to-clone move never went through; and the
+      # abort advised "delete the profile version" -- for `.git` that means deleting the old
+      # clone's repository THROUGH the link.
+      # Inside a clone, `.gitignore` belongs to the repository as well, not to the memory:
+      # the target has its own (written above or already there), and with `.git` gone it
+      # would be the only repository file left in the list.
+      [[ "$b" == .git ]] && continue
+      [[ "$b" == .gitignore && -e "$mem/.git" ]] && continue
       if [[ -e "$target/$b" ]]; then
         cmp -s "$f" "$target/$b" && continue
         # MEMORY.md is the index -- one line per memory, order without meaning. Two
@@ -865,7 +878,11 @@ if [[ "$(ls -A "$mem" 2>/dev/null | LC_ALL=C sort)" == "$(ls -A "$target" | LC_A
     # Save immediately, not at the next wrap-up. Between linking and the first push the state
     # is LOCAL ONLY -- before the move a sync client carried it without being asked. That gap
     # is the price of the move, and this is where it belongs squeezed to zero.
-    memory_push "$target" "moved from the cloud folder" || true
+    # The commit message names where the memory came from. A fixed "moved from the cloud
+    # folder" was wrong for a clone-to-clone move and for a plain profile folder.
+    if (( relinking )); then origin="moved from ${oldtarget##*[\\/]}"
+    else origin="first link"; fi
+    memory_push "$target" "$origin" || true
     # Machine marker in the OLD folder: it tells --retire that this machine is done.
     if cr="$(cloud_memroot)" && [[ -d "$cr/$name" ]]; then
       printf '%s %s migrated %s\n' "$(host_key)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$n" > "$cr/$name/.migrated-$(host_key)"

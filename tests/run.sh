@@ -4162,6 +4162,75 @@ test_linkmemory() {
   assert_eq "--relink without an existing link: harmless" "0" "$rc"
 }
 
+# --relink from one memory CLONE to another (e.g. a session that got a new id). Every other
+# --relink case starts from a folder without git, and that is how this one went unseen: the
+# old clone's `.git` was swept into the file list, the dry run promised a move, the real run
+# aborted on `.git` as a "conflict" and advised deleting it -- through the link.
+test_relinkclone() {
+  head_ "link-memory --git --relink: from one memory clone to another"
+  local LM="$ROOT/launcher/link-memory.sh"
+  local base="$TMPROOT/rc.$RANDOM"
+  local cfg="$base/cfg" cloneroot="$base/clones" repo="$base/proj"
+  mkdir -p "$cfg" "$cloneroot" "$repo" "$base/bare"
+  local slug mem out rc n
+  slug="$(slug_of "$repo")"; mem="$cfg/projects/$slug/memory"
+  for n in old new; do
+    git init --bare -q "$base/bare/memory-$n.git"
+    git clone -q "$base/bare/memory-$n.git" "$cloneroot/$n" 2>/dev/null
+  done
+  # Both clones exist, so no step needs the network; the host is unresolvable on purpose.
+  lm() { CLAUDE_CONFIG_DIR="$cfg" SESSION_MEMORY_REPO_DIR="$cloneroot" \
+         SESSION_MEMORY_SSH_HOST="example.invalid" bash "$LM" "$@" "$repo" 2>&1; }
+  files() { ls -A "$1" | grep -v '^\.git' | LC_ALL=C sort | paste -sd' ' -; }
+
+  # fixture: the tool itself links the profile memory to clone "old"
+  mkdir -p "$mem"; printf -- '- [A](a.md)\n' > "$mem/MEMORY.md"; echo old-a > "$mem/a.md"
+  rc=0; out="$(lm --git --name old)" || rc=$?
+  assert_eq "fixture: memory linked to clone 'old'" "0" "$rc"
+  assert_eq "fixture: the files are in clone 'old'" "MEMORY.md a.md" "$(files "$cloneroot/old")"
+  # clone "new" already holds a memory of its own
+  printf -- '- [B](b.md)\n' > "$cloneroot/new/MEMORY.md"; echo new-b > "$cloneroot/new/b.md"
+  git -C "$cloneroot/new" add -A
+  git -C "$cloneroot/new" -c user.name=t -c user.email=t@t commit -qm init
+  git -C "$cloneroot/new" push -q origin HEAD 2>/dev/null
+  local old_head; old_head="$(git -C "$cloneroot/old" rev-parse HEAD)"
+
+  # dry run, target clone not there yet: `.git` must not be announced as a move
+  rc=0; out="$(lm -n --git --relink --name fresh)" || rc=$?
+  assert_eq "dry run, target clone missing: exit 0" "0" "$rc"
+  assert_eq "dry run, target clone missing: only memory files move" \
+    "[move] 2 file(s) exist only in the profile and come into the target: MEMORY.md a.md" \
+    "$(printf '%s\n' "$out" | grep -F '[move]')"
+  assert_eq "dry run creates no clone" "new old" "$(ls -A "$cloneroot" | LC_ALL=C sort | paste -sd' ' -)"
+
+  # dry run onto the existing clone: no `.git` conflict
+  rc=0; out="$(lm -n --git --relink --name new)" || rc=$?
+  assert_eq "dry run onto an existing clone: exit 0" "0" "$rc"
+  assert_eq "dry run onto an existing clone: only the memory file moves" \
+    "[move] 1 file(s) exist only in the profile and come into the target: a.md" \
+    "$(printf '%s\n' "$out" | grep -F '[move]')"
+  if printf '%s\n' "$out" | grep -qF '[abort]'; then
+    bad "dry run onto an existing clone: no conflict" "$out"
+  else ok "dry run onto an existing clone: no conflict"; fi
+
+  # the real move
+  rc=0; out="$(lm --git --relink --name new)" || rc=$?
+  assert_eq "clone-to-clone move: exit 0" "0" "$rc"
+  assert_eq "ls through the link shows the merged memory" "MEMORY.md a.md b.md" "$(files "$mem")"
+  assert_eq "the index carries both entries" "- [A](a.md) - [B](b.md)" \
+    "$(LC_ALL=C sort "$cloneroot/new/MEMORY.md" | paste -sd' ' -)"
+  assert_eq "the move reached the new remote" "MEMORY.md a.md b.md" \
+    "$(git --git-dir="$base/bare/memory-new.git" ls-tree --name-only HEAD | grep -v '^\.git' | LC_ALL=C sort | paste -sd' ' -)"
+  assert_eq "the commit names where it came from" "memory: moved from old" \
+    "$(git --git-dir="$base/bare/memory-new.git" log -1 --format=%s | sed 's/ (.*//')"
+  # the old clone is another place's memory, and its repository stays whole
+  assert_eq "the old clone keeps its files" "MEMORY.md a.md" "$(files "$cloneroot/old")"
+  assert_eq "the old clone keeps its history" "$old_head" "$(git -C "$cloneroot/old" rev-parse HEAD 2>&1)"
+  assert_eq "the old clone has nothing uncommitted" "" "$(git -C "$cloneroot/old" status --porcelain 2>&1)"
+  assert_eq "the new clone still pushes to its own remote" "memory-new.git" \
+    "$(git -C "$cloneroot/new" remote get-url origin | sed 's|.*/||')"
+}
+
 # --------------------------------------------------------------------------
 # memory stamp + launcher display
 # --------------------------------------------------------------------------
@@ -5805,10 +5874,11 @@ case "${1:-all}" in
   unknownarm) test_unknownarm ;;
   linkmemory) test_linkmemory ;;
   gitmemory) test_gitmemory ;;
+  relinkclone) test_relinkclone ;;
   automemory) test_automemory ;;
   clone) test_clone ;;
-  all)     test_watcher; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_linkmemory; test_gitmemory; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
-  *) echo "usage: run.sh [watcher|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|linkmemory|gitmemory|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
+  all)     test_watcher; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_linkmemory; test_gitmemory; test_relinkclone; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
+  *) echo "usage: run.sh [watcher|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|linkmemory|gitmemory|relinkclone|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
 esac
 
 printf '\n%s\n' "----------------------------------------"
