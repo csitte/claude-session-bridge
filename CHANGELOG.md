@@ -28,6 +28,12 @@ commit it names will say why.
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
 
 ### Fixed
+- **`--status` names orphaned scripts instead of counting them.** A watcher started with
+  `... > /dev/null &` in a foreground call keeps running after the call returns, and nobody
+  reads its output. `--status` called it `delivering` and, next to the real arm, reported a
+  `DUPLICATE` ("every message arrives that many times"). It now shows `ORPHANED`, leaves it out
+  of `delivering` and `DUPLICATE`, and says why stopping it is safe. Decided over the msys
+  parent edge; without `/proc` nothing changes. See `docs/watcher.md`.
 - **`link-memory.sh --git --relink` from one memory clone to another now goes through.**
   The old clone's `.git` was swept into the file list: the dry run announced it as a move
   and exited 0, the real run created the remote and the clone, then aborted with `.git` as

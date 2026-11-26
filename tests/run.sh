@@ -3934,6 +3934,49 @@ STUB
   WATCH_BRIDGE_PROC=0 arm >/dev/null
   assert_eq "resolve: control -- unresolved, nothing is touched" "" "$(cat "$log")"
 
+  # --- orphaned scripts: running, but nobody reads them -----------------------------
+  # Seen in the field: a session armed once with `... --once > /dev/null &` in a foreground
+  # call and properly six seconds later. `--status` reported a DUPLICATE ("every message
+  # arrives that many times") although the first one wrote into the void. 9001/333 is the
+  # real arm (wrapper under claude); 9010/444 is the literal-id orphan (msys parent 1);
+  # 9021/556 the orphan below a surviving forked subshell (9020/555) whose Windows chain
+  # is broken, so the inventory reports that wrapper with under-claude 0.
+  rm -rf "$W/proc"; mkdir -p "$W/proc"
+  mkproc 9001 222 1    bash -c "eval 'bash /x/watch-bridge.sh shared'"
+  mkproc 9002 333 9001 bash /x/watch-bridge.sh shared
+  mkproc 9010 444 1    bash /x/watch-bridge.sh shared
+  mkproc 9020 555 1    bash -c "cd /x && bash /x/watch-bridge.sh shared &"
+  mkproc 9021 556 9020 bash /x/watch-bridge.sh shared
+  local inv_real inv_lit inv_sub
+  inv_real=$'script|shared|333|400|0|09-01 10:05\nwrapper|shared|222|400|1|09-01 10:05'
+  inv_lit=$'script|shared|444|400|0|09-01 10:05'
+  inv_sub=$'script|shared|556|400|0|09-01 10:05\nwrapper|shared|555|400|0|09-01 10:05'
+
+  mk_stub "$inv_real"$'\n'"$inv_lit"$'\n'"$inv_sub"$'\nclaudepid|-|40|0|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +333 .*delivering'; then ok "orphan: the real arm still delivers"
+  else bad "orphan: the real arm still delivers" "$out"; fi
+  if printf '%s\n' "$out" | grep -qE '^shared +444 .*ORPHANED'; then ok "orphan: a literal-id script without a parent is ORPHANED"
+  else bad "orphan: a literal-id script without a parent is ORPHANED" "$out"; fi
+  if printf '%s\n' "$out" | grep -qE '^shared +556 .*ORPHANED'; then ok "orphan: a script below a wrapper outside claude.exe is ORPHANED"
+  else bad "orphan: a script below a wrapper outside claude.exe is ORPHANED" "$out"; fi
+  if printf '%s\n' "$out" | grep -q 'DUPLICATE'; then bad "orphan: orphans are no half of a DUPLICATE" "$out"
+  else ok "orphan: orphans are no half of a DUPLICATE"; fi
+  if printf '%s\n' "$out" | grep -qE '^ORPHANED: PID .*(444|556)'; then ok "orphan: the summary line names them"
+  else bad "orphan: the summary line names them" "$out"; fi
+
+  # Control, and the reason the cases above can go red: same processes, no /proc -- the
+  # verdict cannot be made, and the old picture comes back.
+  out="$(WATCH_BRIDGE_PROC=0 wb --status shared)"
+  if printf '%s\n' "$out" | grep -q 'DUPLICATE'; then ok "orphan: control -- without /proc it is a DUPLICATE as before"
+  else bad "orphan: control -- without /proc it is a DUPLICATE as before" "$out"; fi
+
+  # An orphan alone is no delivery: the id has no delivering row.
+  mk_stub "$inv_lit"$'\nclaudepid|-|40|0|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -q 'delivering'; then bad "orphan: an orphan alone does not count as delivering" "$out"
+  else ok "orphan: an orphan alone does not count as delivering"; fi
+
   # PowerShell half: the id classification itself, against a synthetic process table.
   if ! has_inventory; then
     printf '  skip no PowerShell -- the id classification cannot be exercised here\n'

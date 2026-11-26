@@ -724,6 +724,29 @@ a non-zero exit was proposed and rejected: a fleet overview calls `--status` wit
 and reads the inventory, so a failure exit would turn the one diagnosis that surfaces the
 problem into what looks like a broken tool call.
 
+### An orphaned script: running, but nobody reads it
+
+A fourth row exists: `ORPHANED — no session reads it, delivers nothing`. It appears when a
+session arms in a **foreground** call with `... --once > /dev/null 2>&1 &`: the call returns at
+once, the script keeps running and writes into the void. In the case that led to this check,
+the session armed properly six seconds later, and `--status` reported both as `delivering` plus
+a `DUPLICATE` ("every message arrives that many times") — wrong, since the first one's output
+reached nobody.
+
+The orphan check inside the script (above) does not catch it: its msys parent lives, or was 1
+from the start. So `--status` walks the other way: Windows pid of the script → msys pid → msys
+parent → that parent's Windows pid → the wrapper row in the inventory. A wrapper under
+`claude.exe` means a reader; a parent of 1, or a wrapper whose chain does not reach
+`claude.exe`, means orphaned. Without `/proc` nothing is decided and everything stays as
+before.
+
+An orphan counts neither as delivering nor as half of a `DUPLICATE`. If it is the only one for
+its id, the coverage check reports the session as unarmed, which it is. It is **not harmless**
+even next to a delivering arm: its `echo` into the void succeeds, so it enters the message
+into the mark. If the real arm ends first and a second message arrives in the seconds between,
+the re-arm takes over a mark that already lists it, and it is never reported. Stopping an
+orphan is safe.
+
 ### Telling the middle state apart from the harmless one
 
 Until recently `--status` could not actually distinguish those two rows. It sees watcher

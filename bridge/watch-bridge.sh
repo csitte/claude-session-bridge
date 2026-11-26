@@ -995,6 +995,87 @@ resolve_unknown_arms() {
   done
 }
 
+# --- Does a script have a reader? ---------------------------------------------------
+# Reads the inventory from stdin and writes it to stdout. Every `script` row gets a verdict
+# in its fifth field (`under-claude` for wrappers, always 0 for scripts until now):
+#   L  = its wrapper is under claude.exe -- a session reads what it reports.
+#   V  = orphaned: no wrapper (msys parent 1), or one whose chain does not lead to
+#        claude.exe. Nobody reads what it reports.
+#   0  = not determined (no /proc, process gone, wrapper not in the inventory) -- as before.
+# The path is the one `resolve_unknown_arms` takes, in the other direction:
+#   Windows pid of the script -> msys pid -> msys parent -> its Windows pid
+#   -> the `wrapper` row with that pid and its `under-claude`.
+#
+# Why: a session once armed with `... --once > /dev/null 2>&1 &` in a foreground call and,
+# six seconds later, properly. The call returned, the script kept running and wrote into
+# the void. `--status` counted it as "delivering" next to the real one and reported a
+# DUPLICATE ("every message arrives that many times"). Both wrong. Reproduced with a probe
+# id: a literal id leaves the script with msys parent 1; with `cd ... && bash ... &` a forked
+# subshell stays as the parent, and its Windows chain is broken. The script's own orphan
+# check (`parent_watch`) catches neither: its parent lives, or was 1 from the start.
+#
+# Nothing changes for `L` and `0`. Only `status_report` reads `V`. Nobody else reads the
+# field on scripts: `delivery_state` and `_read_existing` only look at it for wrappers.
+mark_script_readers() {
+  local proc="${WATCH_BRIDGE_PROC:-/proc}"
+  local -a lines=()
+  local line have=0
+  while IFS= read -r line; do
+    lines+=("$line")
+    [[ "$line" == script\|* ]] && have=1
+  done
+  if [[ "$have" -eq 0 || "$proc" == 0 || ! -d "$proc" ]]; then
+    [[ ${#lines[@]} -gt 0 ]] && printf '%s\n' "${lines[@]}"
+    return 0
+  fi
+
+  local kind id pid age under started
+  local -A sc=() wunder=()
+  for line in "${lines[@]}"; do
+    IFS='|' read -r kind id pid age under started <<< "$line"
+    case "$kind" in
+      script)  sc[$pid]=1 ;;
+      wrapper) wunder[$pid]=$under ;;
+    esac
+  done
+
+  # One pass over /proc, as in `resolve_unknown_arms`: `read` only, every access may fail.
+  # The parent edge is read for the scripts only.
+  local -A msys_of=() win_of=() ppid_of=()
+  local d mp wp pp
+  for d in "$proc"/[0-9]*; do
+    mp=${d##*/}; wp=""
+    { read -r wp < "$d/winpid"; } 2>/dev/null || continue
+    [[ -n "$wp" ]] || continue
+    win_of[$mp]=$wp
+    if [[ -n "${sc[$wp]+x}" ]]; then
+      pp=""
+      { read -r pp < "$d/ppid"; } 2>/dev/null || continue
+      msys_of[$wp]=$mp; ppid_of[$mp]=$pp
+    fi
+  done
+
+  local urteil pw
+  for line in "${lines[@]}"; do
+    if [[ "$line" != script\|* ]]; then printf '%s\n' "$line"; continue; fi
+    IFS='|' read -r kind id pid age under started <<< "$line"
+    urteil=0
+    mp=${msys_of[$pid]:-}
+    if [[ -n "$mp" ]]; then
+      pp=${ppid_of[$mp]:-}
+      if [[ "$pp" =~ ^[0-9]+$ && "$pp" -le 1 ]]; then
+        urteil=V
+      elif [[ -n "$pp" ]]; then
+        pw=${win_of[$pp]:-}
+        if [[ -n "$pw" && -n "${wunder[$pw]+x}" ]]; then
+          if [[ "${wunder[$pw]}" == 1 ]]; then urteil=L; else urteil=V; fi
+        fi
+      fi
+    fi
+    printf 'script|%s|%s|%s|%s|%s\n' "$id" "$pid" "$age" "$urteil" "$started"
+  done
+}
+
 # --- Taking the own process tree out of the inventory ------------------------------
 # When an arm checks whether a watcher already delivers for its id, the inventory also
 # shows ITSELF -- and until 2026-10-08 it took itself for its predecessor. Two effects,
@@ -1328,7 +1409,7 @@ PS_INV
   WATCH_BRIDGE_SPIN_MINAGE="$spin_minage" WATCH_BRIDGE_SPIN_MINPCT="$spin_minpct" \
   WATCH_BRIDGE_ZOMBIE_MINAGE="$zombie_minage" \
     powershell.exe -NoProfile -NonInteractive -Command "$code" 2>/dev/null \
-    | tr -d '\r' | resolve_unknown_arms | drop_own_tree > "$cache.tmp" 2>/dev/null
+    | tr -d '\r' | resolve_unknown_arms | mark_script_readers | drop_own_tree > "$cache.tmp" 2>/dev/null
   mv -f "$cache.tmp" "$cache" 2>/dev/null || true
   cat "$cache" 2>/dev/null || true
 }
@@ -1692,7 +1773,7 @@ checkout_hint() { # $1 = the id it was called with; prints to stdout
 status_report() {
   local filter="${1:-}" grace="${WATCH_BRIDGE_START_GRACE:-90}"
   local kind id pid age under started st r
-  local -A live=() count=() young=() svc=() wrap=() wraprow=() huelle=()
+  local -A live=() count=() young=() svc=() wrap=() wraprow=() huelle=() orphan=()
   local -a rows=() spinners=() zombies=() unknownarms=()
   while IFS='|' read -r kind id pid age under started; do
     [[ -n "${kind:-}" ]] || continue
@@ -1724,6 +1805,15 @@ status_report() {
       # it. Without this line the only delivery path of an id would stand in the
       # diagnostics as a silent remnant for good.
       [[ "$kind" == service ]] && { live["$id"]=1; svc["$id"]=1; }
+      # An orphaned script (`mark_script_readers`) gets a row but does not count: it
+      # delivers nothing, so it is neither "delivering" nor half of a DUPLICATE. If no other
+      # arm exists for the id, the coverage check below reports the session as unarmed --
+      # which is exactly what it is.
+      if [[ "$kind" == script && "$under" == V ]]; then
+        orphan["$pid"]=1
+        rows+=("$id|$pid|$started|${age:-0}")
+        continue
+      fi
       rows+=("$id|$pid|$started|${age:-0}")
       count["$id"]=$(( ${count[$id]:-0} + 1 ))
       [[ "${age:-0}" -le "$grace" ]] && young["$id"]=1
@@ -1771,7 +1861,11 @@ status_report() {
     printf '%-16s %-8s %-12s %s\n' "SESSION" "PID" "ARMED" "STATUS"
     for r in "${rows[@]}"; do
       IFS='|' read -r id pid started age <<<"$r"
-      if   [[ "$age" -le "$grace" ]];    then st="starting (${age}s)"
+      # ORPHANED comes before the grace period: a script without a reader is not stepping
+      # aside, it never had a reader -- "starting" would be a promise without an end.
+      if   [[ -n "${orphan[$pid]:-}" ]]; then
+        st="ORPHANED — no session reads it, delivers nothing"
+      elif [[ "$age" -le "$grace" ]];    then st="starting (${age}s)"
       elif [[ -n "${svc[$id]:-}" ]];     then st="delivering (service, no session)"
       elif [[ -n "${huelle[$id]:-}" ]];  then st="SHELL without its script — delivers nothing; arm now"
       elif [[ -n "${live[$id]:-}" ]];    then st="delivering"
@@ -1790,6 +1884,15 @@ status_report() {
         echo "DUPLICATE: '$id' has ${count[$id]} old watchers — every message arrives that many times."
       fi
     done
+    # Not harmless, even next to a delivering arm: its `echo` goes nowhere and succeeds, and
+    # then it enters the message into the mark (case (2) in the warning box before the
+    # `state_save` call in the main loop). If the real arm ends first and a second message arrives in the seconds
+    # between, the re-arm takes over a mark that already lists it.
+    if [[ ${#orphan[@]} -gt 0 ]]; then
+      echo "ORPHANED: PID ${!orphan[*]} — started with '&' or its shell is gone; what it reports" \
+           "reaches no session. Stopping it is safe: it still enters messages into the mark" \
+           "and can swallow one that the next arm should report."
+    fi
   fi
 
   # Arms without a determinable id: independent of the id filter, since which session they
