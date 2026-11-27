@@ -1014,8 +1014,9 @@ resolve_unknown_arms() {
 # subshell stays as the parent, and its Windows chain is broken. The script's own orphan
 # check (`parent_watch`) catches neither: its parent lives, or was 1 from the start.
 #
-# Nothing changes for `L` and `0`. Only `status_report` reads `V`. Nobody else reads the
-# field on scripts: `delivery_state` and `_read_existing` only look at it for wrappers.
+# Nothing changes for `L` and `0`. Three readers act on `V`: `status_report` names it,
+# `delivery_state` does not count it as delivering, and `_read_existing` hands it to the
+# arm, which ends it (see `handle_existing`).
 mark_script_readers() {
   local proc="${WATCH_BRIDGE_PROC:-/proc}"
   local -a lines=()
@@ -1422,10 +1423,14 @@ PS_INV
 delivery_state() { # $1 = id
   command -v powershell.exe >/dev/null 2>&1 || { echo unknown; return 0; }
   local want="$1" kind id pid age under started
-  local seen_script=0 delivering=0
+  local seen_script=0 delivering=0 orphan_seen=0
   while IFS='|' read -r kind id pid age under started; do
     [[ "$kind" == script || "$kind" == wrapper || "$kind" == service ]] || continue
     [[ "${id:-}" == "$want" ]] || continue
+    # An orphaned script (`V`) delivers nothing. Next to a live wrapper it used to make the
+    # pair "delivering"; now it only makes the id "stale", and the arm hint's advice --
+    # arm again, the arm clears the remnant -- is true for it.
+    if [[ "$kind" == script && "$under" == V ]]; then orphan_seen=1; continue; fi
     [[ "$kind" == script ]] && seen_script=1
     [[ "$kind" == wrapper && "$under" == 1 ]] && delivering=1
     # A service is both halves in one process: it delivers, and by construction there is
@@ -1439,7 +1444,7 @@ delivery_state() { # $1 = id
   # reported as one: the advice that goes with "stale" -- arm now, the arm clears it --
   # is exactly right for it.
   if   [[ $delivering -eq 1 && $seen_script -eq 1 ]]; then echo delivering
-  elif [[ $seen_script -eq 1 || $delivering -eq 1 ]]; then echo stale
+  elif [[ $seen_script -eq 1 || $delivering -eq 1 || $orphan_seen -eq 1 ]]; then echo stale
   else echo none; fi
 }
 
@@ -1891,7 +1896,7 @@ status_report() {
     if [[ ${#orphan[@]} -gt 0 ]]; then
       echo "ORPHANED: PID ${!orphan[*]} — started with '&' or its shell is gone; what it reports" \
            "reaches no session. Stopping it is safe: it still enters messages into the mark" \
-           "and can swallow one that the next arm should report."
+           "and can swallow one that the next arm should report. Arming again ends it."
     fi
   fi
 
@@ -2598,7 +2603,7 @@ fi
 # assignments here hit the `local` variables of `handle_existing`, not globals.
 _read_existing() {
   delivering=0 script_pid="" unattributable=0 wrapper_live=0
-  stale=() spin=()
+  stale=() spin=() orphans=()
   while IFS='|' read -r kind id pid age under started; do
     # An arm whose id cannot be determined: it may be the wrapper of the very process we
     # are about to end as a "silent remnant" -- and it cannot be proven either way, because
@@ -2632,6 +2637,13 @@ _read_existing() {
       script_pid="$pid"; wrapper_live=1
       continue
     fi
+    # An orphaned script (`mark_script_readers`: `V`) is neither the predecessor nor a
+    # remnant that needs the guards below. It is not `script_pid`: next to a live wrapper it
+    # made the pair "delivering", this arm stepped aside, and `alive_adopt` took the
+    # orphan's pid as the sign of life. It is not in `stale` either: the age filter there
+    # protects a second arm that is still starting, and an orphan is most often seconds old
+    # (the `&` call and the proper arm six seconds apart).
+    if [[ "$kind" == script && "$under" == V ]]; then orphans+=("$pid"); continue; fi
     [[ "$kind" == wrapper && "$under" == 1 ]] && wrapper_live=1
     [[ "$kind" == script ]] && script_pid="$pid"
     [[ "${age:-0}" -gt 30 ]] && stale+=("$pid")
@@ -2660,7 +2672,7 @@ handle_existing() {
 
   local kind id pid age under started
   local delivering=0 script_pid="" unattributable=0 wrapper_live=0
-  local -a stale=() spin=()
+  local -a stale=() spin=() orphans=()
   _read_existing
 
   # "Delivering" here means what it means in --status: a wrapper under claude.exe AND a
@@ -2686,6 +2698,23 @@ handle_existing() {
     powershell.exe -NoProfile -NonInteractive \
       -Command "Stop-Process -Id $slist -Force -ErrorAction SilentlyContinue" >/dev/null 2>&1
     echo "watch-bridge: killed ${#spin[@]} orphaned console(s) with sustained load (PID $slist)" >&2
+  fi
+
+  # Orphaned scripts of this id: ALWAYS end them, like the spinners -- also when this arm
+  # steps aside, and also while an arm without a determinable id runs. Nobody reads what
+  # they report, so ending one cannot cut a delivery. Leaving one is not harmless: it
+  # enters each message into the mark after an `echo` into the void, and the next arm then
+  # takes over a mark that already lists a message nobody was told about.
+  # Why the id-less guard does not apply: that guard exists because a remnant of this id
+  # might be the live script of such an arm, and nothing proves otherwise. `V` is that
+  # proof: its msys parent is 1, or a known wrapper outside claude.exe. An id-less wrapper
+  # is not in the inventory as a wrapper, so it cannot produce a `V`.
+  # Without /proc there is no verdict, `orphans` stays empty, and nothing changes.
+  if [[ ${#orphans[@]} -gt 0 ]]; then
+    local olist; olist=$(IFS=,; echo "${orphans[*]}")
+    powershell.exe -NoProfile -NonInteractive \
+      -Command "\$ziel = @($olist); Get-CimInstance Win32_Process | Where-Object { \$ziel -contains [int]\$_.ProcessId -and \$_.CommandLine -like '*watch-bridge.sh*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1
+    echo "watch-bridge: ended orphaned script(s) of '$me' (PID $olist) -- no session read them." >&2
   fi
 
   # Stepping aside is only safe while the predecessor KEEPS LIVING -- and at the moment of

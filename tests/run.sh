@@ -3998,6 +3998,50 @@ STUB
   if printf '%s\n' "$out" | grep -q 'delivering'; then bad "orphan: an orphan alone does not count as delivering" "$out"
   else ok "orphan: an orphan alone does not count as delivering"; fi
 
+  # --- arming ends orphans of its own id ------------------------------------------
+  # Same processes. `--status` names an orphan; the next arm now ends it -- always: also
+  # when it steps aside, also when the orphan is seconds old, also while an id-less arm
+  # runs. Each case below fails against the arm that only knew `stale`.
+  arm_as() { ( export PATH="$W/bin:$PATH" WATCH_BRIDGE_INV_TTL=0 SESSION_BRIDGE_DIR="$B" \
+                      WATCH_BRIDGE_HANDOVER_WAIT=0 WATCH_BRIDGE_PROC="$W/proc"
+               unset WATCH_BRIDGE_NO_REAP; timeout 3 bash "$WATCHER" "$1" 1 2>&1 ); }
+
+  mk_stub "$inv_real"$'\n'"$inv_lit"$'\n'"$inv_sub"$'\nclaudepid|-|40|0|0|'
+  : > "$log"
+  out="$(arm_as shared)"
+  if printf '%s\n' "$out" | grep -q 'already delivering (PID 333)'; then
+    ok "orphan arm: steps aside for the real arm, and names its pid, not an orphan's"
+  else bad "orphan arm: steps aside for the real arm, and names its pid, not an orphan's" "$out"; fi
+  assert_eq "orphan arm: ... and ends both orphans before it goes" "-Id 444,556" "$(cat "$log")"
+
+  local inv_young=$'script|shared|444|5|0|09-01 10:05'
+  mk_stub "$inv_young"$'\nclaudepid|-|40|0|0|'
+  : > "$log"
+  out="$(arm_as shared)"
+  assert_eq "orphan arm: an orphan five seconds old is ended too (the age filter guards arms, not orphans)" "-Id 444" "$(cat "$log")"
+  if printf '%s\n' "$out" | grep -q 'ended orphaned script'; then ok "orphan arm: ... and it says so"
+  else bad "orphan arm: ... and it says so" "$out"; fi
+
+  mk_stub "$inv_young"$'\nunknown|-|777|400|0|09-01 10:05\nclaudepid|-|40|0|0|'
+  : > "$log"
+  arm_as shared >/dev/null
+  assert_eq "orphan arm: an id-less arm does not protect an orphan -- V is the proof the guard lacks" "-Id 444" "$(cat "$log")"
+
+  # Control: without /proc there is no verdict, and the young script is left alone as before.
+  mk_stub "$inv_young"$'\nclaudepid|-|40|0|0|'
+  : > "$log"
+  ( export PATH="$W/bin:$PATH" WATCH_BRIDGE_INV_TTL=0 SESSION_BRIDGE_DIR="$B" WATCH_BRIDGE_PROC=0
+    unset WATCH_BRIDGE_NO_REAP; timeout 3 bash "$WATCHER" shared 1 >/dev/null 2>&1 )
+  assert_eq "orphan arm: control -- without /proc nothing is ended" "" "$(cat "$log")"
+
+  # The fold's arm hint: a live wrapper next to an orphan used to read as "delivering", so
+  # the one reminder every session reads at startup stayed silent.
+  mk_stub $'wrapper|shared|222|400|1|09-01 10:05\n'"$inv_lit"$'\nclaudepid|-|40|0|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --fold shared)"
+  if printf '%s\n' "$out" | grep -q 'only a silent watcher remnant'; then
+    ok "orphan fold: a wrapper next to an orphan is a remnant, not a delivery"
+  else bad "orphan fold: a wrapper next to an orphan is a remnant, not a delivery" "$out"; fi
+
   # PowerShell half: the id classification itself, against a synthetic process table.
   if ! has_inventory; then
     printf '  skip no PowerShell -- the id classification cannot be exercised here\n'

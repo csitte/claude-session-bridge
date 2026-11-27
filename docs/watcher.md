@@ -747,6 +747,22 @@ into the mark. If the real arm ends first and a second message arrives in the se
 the re-arm takes over a mark that already lists it, and it is never reported. Stopping an
 orphan is safe.
 
+**Arming again ends it.** Every arm reads the same verdict and ends the orphaned scripts of
+its own id, like the orphaned consoles:
+- also when it then steps aside because a real arm is delivering;
+- also when the orphan is only seconds old. The 30-second filter on remnants protects a
+  second arm that is still starting, not an orphan, and the `&` call and the proper arm are
+  typically seconds apart;
+- also while an arm without a determinable id runs. That guard exists because a remnant might
+  be the live script of such an arm; the verdict is the proof that it is not, since a wrapper
+  without an id is not in the inventory as a wrapper and cannot make a script orphaned.
+
+An orphan is also no longer taken for the predecessor. Next to a live wrapper it used to make
+the pair "delivering", the arm stepped aside naming the orphan's pid and recorded it as the
+sign of life for the Stop hook; and the fold's arm reminder stayed silent. As with remnants,
+only a process that still carries `watch-bridge.sh` in its command line at that moment is
+ended. Without `/proc` there is no verdict, and nothing changes.
+
 ### Telling the middle state apart from the harmless one
 
 Until recently `--status` could not actually distinguish those two rows. It sees watcher

@@ -28,6 +28,12 @@ commit it names will say why.
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
 
 ### Fixed
+- **Arming again ends an orphaned script of the same id.** `--status` named it `ORPHANED`
+  since 2026-11-26, but the next arm left it running: it is seconds old, so the remnant
+  filter spared it, and next to an id-less arm nothing was cleared at all. Now every arm
+  ends it, also when stepping aside. Next to a live wrapper an orphan no longer makes the
+  pair "delivering": the step-aside line names the real arm's pid, and the fold reminds
+  again. See `docs/watcher.md`, "An orphaned script".
 - **The first arm on an empty bridge no longer dies.** With no message in the bridge yet,
   the watcher ended at once with `seen: unbound variable` (bash 5.3 under `set -u`), so a
   new installation got no push until someone else had written. It now takes a baseline of
