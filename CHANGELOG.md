@@ -28,6 +28,10 @@ commit it names will say why.
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
 
 ### Fixed
+- **The first arm on an empty bridge no longer dies.** With no message in the bridge yet,
+  the watcher ended at once with `seen: unbound variable` (bash 5.3 under `set -u`), so a
+  new installation got no push until someone else had written. It now takes a baseline of
+  0 files and delivers the first message.
 - **`--status` names orphaned scripts instead of counting them.** A watcher started with
   `... > /dev/null &` in a foreground call keeps running after the call returns, and nobody
   reads its output. `--status` called it `delivering` and, next to the real arm, reported a

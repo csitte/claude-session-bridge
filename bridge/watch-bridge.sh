@@ -2849,8 +2849,11 @@ near_miss() { # $1=to-field
 }
 
 shopt -s nullglob
-declare -A seen
-declare -A retry
+# `=()`, not a bare `declare -A`: under `set -u` bash 5.3 calls a declared but never
+# assigned array unbound, and `${#seen[@]}` in the grace line killed the first arm on an
+# empty bridge -- every new installation (26.11.2026).
+declare -A seen=()
+declare -A retry=()
 
 # How often a file that is not readable yet is looked at again before the watcher
 # gives up on it. A synced folder (Drive, Dropbox, a network share) can publish the

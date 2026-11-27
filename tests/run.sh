@@ -1632,6 +1632,27 @@ test_markrules() {
   else bad "... delivering s2 only" "stdout=[$(cat "$out4")] stderr=[$(cat "$out4.err")]"; fi
   if grep -q 'baseline caught up' "$out4.err"; then ok "... and stderr says the baseline caught up"
   else bad "... and stderr says the baseline caught up" "$(cat "$out4.err")"; fi
+
+  # Empty bridge. A new user arms before anyone has written a single message. The grace
+  # line counted the seen files with `${#seen[@]}`, and under `set -u` bash 5.3 calls an
+  # empty `declare -A` unbound: the first arm of every new installation died at once
+  # (found 26.11.2026 with an empty probe bridge). The suite missed it because it runs
+  # with the grace switched off.
+  local b5 td5 out5 p5 rc5; b5="$(new_bridge)"; td5="$TMPROOT/markrules5.$RANDOM"; mkdir -p "$td5"
+  out5="$TMPROOT/markrules5.$RANDOM.log"
+  ( export TMPDIR="$td5" SESSION_BRIDGE_DIR="$b5" WATCH_BRIDGE_NO_REAP=1 \
+           WATCH_BRIDGE_BASELINE_SETTLE=1 WATCH_BRIDGE_BASELINE_ROUNDS=1
+    timeout 60 bash "$WATCHER" app 1 --once > "$out5" 2> "$out5.err" ) &
+  p5=$!
+  for i in $(seq 1 60); do grep -q 'baseline taken' "$out5.err" 2>/dev/null && break; sleep 0.5; done
+  sleep 3                                                  # the grace is over by now
+  post "$b5" 2026-01-01T000000Z__other__e1 other app
+  wait "$p5"; rc5=$?
+  if grep -q 'baseline taken (0 files)' "$out5.err"; then ok "empty bridge: the grace line counts 0 files"
+  else bad "empty bridge: the grace line counts 0 files" "stderr=[$(cat "$out5.err")]"; fi
+  if [[ "$rc5" == 0 ]] && grep -q 'e1.md' "$out5"; then
+    ok "... and the first arm lives on and delivers the first message"
+  else bad "... and the first arm lives on and delivers the first message" "rc=$rc5 stdout=[$(cat "$out5")] stderr=[$(cat "$out5.err")]"; fi
 }
 
 test_orphan() {
