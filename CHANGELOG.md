@@ -19,7 +19,8 @@ commit it names will say why.
   watcher globs `threads/*/msgs/*.md` (every 3 s); the others read its list from `$TMPDIR`
   and check a one-line beat file. With 12 watchers on a desktop with a virus scanner this
   cut file system operations from about 9,400/s to about 1,500/s, and the worst-case
-  delivery time from 5 s to 3.5 s. An interval on the command line keeps its old meaning;
+  delivery time from 5 s to 3.5 s. The virus scanner itself gained little: a later on/off
+  test showed the watchers were only a few percent of one core of its load. An interval on the command line keeps its old meaning;
   `WATCH_BRIDGE_SHARED=0` switches sharing off. See `docs/watcher.md`.
 - **`--fold` header names the age of `INDEX.md`**: `(INDEX as of 2026-11-23 08:20 UTC lists
   120)` instead of `(INDEX lists 120)`. A count below the number of thread directories is

@@ -112,10 +112,24 @@ trusted yet. For tests, set `SESSION_BRIDGE_DIR` and `WATCH_BRIDGE_SETTLE=0`.
 ### One pass for all watchers of a machine
 
 **Why.** On a Windows desktop with a virus scanner, the scanner process sat at about 18 % CPU
-around the clock, and nearly all of it came from the watchers: each one globbed
-`threads/*/msgs/*.md` every 5 s, and the scanner inspects every one of those file system
-operations. A measurement of the watcher's own CPU (well under 1 % of a core) did not show
-this; the cost lands in another process.
+around the clock, and the watchers looked like the cause: each one globbed
+`threads/*/msgs/*.md` every 5 s, the scanner inspects file system operations, and the numbers
+matched (12 watchers about 9,650 operations/s, the scanner about 10,500/s).
+
+**Correction, measured the same afternoon: the watchers were only a small part of the
+scanner's load.** Six extra old-style watchers (`WATCH_BRIDGE_SHARED=0`, interval 5 s, 810
+operations/s each) against the real bridge, switched on and off seven times for 30 s each:
+- scanner CPU (kernel plus user time from `Win32_Process`, integrated over the window): off
+  16.0 %, on 19.2 % of a core on average, with single windows ranging from 9 to 35 %. In the
+  two quiet pairs: 9.2 against 10.4 and 9.0 against 10.4.
+- scanner operations: off 4,529/s, on 6,188/s. About 4,900 extra watcher operations showed up
+  as about 1,700 at the scanner. That the two numbers matched in the morning was coincidence.
+- Extrapolated, 12 old-style watchers cost the scanner roughly 3 to 7 % of a core. The rest
+  comes from elsewhere.
+
+The shared pass stays anyway: it costs nothing, saves about 85 % of the operations and
+shortens delivery. What it saves at the scanner is small. **If a virus scanner bothers you,
+measure it with and without watchers before blaming them.**
 
 **Measured** with the I/O counter of the watcher's own process
 (`Win32_Process.OtherOperationCount`), 130 threads, 1,779 messages, 20 passes each:

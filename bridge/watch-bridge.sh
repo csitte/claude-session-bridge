@@ -2594,12 +2594,15 @@ fi
 # --- Shared pass per machine ----------------------------------------------------------
 #
 # Found on a Windows desktop with a virus scanner: the scanner process sat at about 18 % CPU
-# around the clock, and nearly all of it was us. Every watcher globbed
-# `threads/*/msgs/*.md` every 5 s, and the scanner inspects each of those file system
-# operations. Measured with the I/O counter of the process itself
+# around the clock, and the watchers looked like the cause: every watcher globbed
+# `threads/*/msgs/*.md` every 5 s, and the scanner inspects file system operations.
+# CORRECTION (same day, six old-style watchers switched on and off): they raised the
+# scanner by about 3 % of a core on average, by about 1 % in quiet periods; most of its load
+# comes from elsewhere (docs/watcher.md). The operations still drop by about 85 %.
+# Measured with the I/O counter of the process itself
 # (`Win32_Process.OtherOperationCount`), 130 threads, 1,779 messages:
 #   - one glob pass: about 3,900 operations, i.e. 780/s per watcher; with 12 watchers about
-#     9,400/s -- that accounts for almost all of the scanner's load (10,500/s).
+#     9,400/s (the scanner counted 10,500/s; the numbers match, the cause does not, see above).
 #   - checking only the 130 `msgs/` folders: about 3,400. Under msys, checking a folder costs
 #     nearly as much as listing it; it saves 13 %.
 #   - native `dir /s /b`: 2,583. Python `os.scandir`: 700, but starting Python per pass costs
