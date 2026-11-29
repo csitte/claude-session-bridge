@@ -14,6 +14,7 @@
 #
 # Usage:  bash tests/run.sh          # all
 #         bash tests/run.sh watcher  # only the watcher tests
+#         bash tests/run.sh shared   # only the shared-pass tests
 #         bash tests/run.sh install  # only the installer tests
 #         bash tests/run.sh newthread # only the --new-thread tests
 #         bash tests/run.sh coverage  # only the coverage tests
@@ -1846,6 +1847,86 @@ test_stophook() {
   assert_eq "... -c now reports it current: exit 0" "0" "$?"
 
   unset -f hook
+}
+
+test_shared() {
+  # One pass over the bridge folder per machine instead of one per watcher. Every other case
+  # in this suite names an interval (`app 1`), and an explicit interval keeps the old
+  # meaning -- so without this group the mode that every real arm runs in would be untested.
+  head_ "watcher: one shared pass per machine"
+  local b td r pa pb bf b1 b2 surv other n gen fb now i
+  local -A pids=() gens=()
+  b="$(new_bridge)"; export SESSION_BRIDGE_DIR="$b"; check_safety
+  td="$TMPROOT/shared.$RANDOM"; r="$TMPROOT/sharedout.$RANDOM"; mkdir -p "$td" "$r"
+  ( export TMPDIR="$td" WATCH_BRIDGE_SCAN_INTERVAL=1 WATCH_BRIDGE_GRACE=0.3
+    exec bash "$WATCHER" app ) > "$r/app" 2> "$r/app.err" & pa=$!
+  # Half a second apart: started together, two scanners run in near lockstep (60 ms apart in
+  # the mutation run), and a sampled PID then hits the same one nearly every time.
+  sleep 0.5
+  ( export TMPDIR="$td" WATCH_BRIDGE_SCAN_INTERVAL=1 WATCH_BRIDGE_GRACE=0.3
+    exec bash "$WATCHER" app-b ) > "$r/app-b" 2> "$r/app-b.err" & pb=$!
+  sleep 3
+  post "$b" 400-both other "app, app-b"
+  wait_for_lines "$r/app" 1 8; wait_for_lines "$r/app-b" 1 8
+  if grep -q "400-both" "$r/app" && grep -q "400-both" "$r/app-b"; then
+    ok "two watchers without an interval both deliver"
+  else bad "two watchers without an interval both deliver" "app: $(cat "$r/app" "$r/app.err") | app-b: $(cat "$r/app-b" "$r/app-b.err")"; fi
+
+  local ng; ng="$(shopt -p nullglob)"; shopt -s nullglob
+  bf=("$td"/watch-bridge-beat-*)
+  assert_eq "they share ONE beat file" "1" "${#bf[@]}"
+  # Sampled over three seconds, not read twice: if both scanned, two reads could still hit
+  # the same writer by chance, and the case would guard nothing.
+  for (( i = 0; i < 10; i++ )); do
+    read -r _ gen n < "${bf[0]}" 2>/dev/null && [[ -n "$n" ]] && { pids["$n"]=1; gens["$gen"]=1; }
+    sleep 0.3
+  done
+  assert_eq "only one of them scans (one PID in the beat line over 3 s)" "1" "${#pids[@]}"
+  # The sharper check: with no new message the generation must not move. Two scanners each
+  # find the other's generation on disk and publish their own -- it changes every pass.
+  assert_eq "... and the list is not rewritten while nothing changes (one generation)" "1" "${#gens[@]}"
+  b1="${!pids[*]}"
+  if [[ "$b1" == "$pa" || "$b1" == "$pb" ]]; then ok "... and it is one of the two watchers"
+  else bad "... and it is one of the two watchers" "beat PID $b1, watchers $pa $pb"; fi
+
+  # The scanner dies: the other one must notice the stale beat line and scan itself.
+  if [[ "$b1" == "$pa" ]]; then kill "$pa"; wait "$pa" 2>/dev/null; surv="$pb"; other=app-b
+  else kill "$pb"; wait "$pb" 2>/dev/null; surv="$pa"; other=app; fi
+  post "$b" 410-after other "$other"
+  wait_for_lines "$r/$other" 2 8
+  if grep -q "410-after" "$r/$other"; then ok "when the scanning watcher dies, the other one still delivers"
+  else bad "when the scanning watcher dies, the other one still delivers" "$(cat "$r/$other" "$r/$other.err")"; fi
+  read -r _ _ b2 < "${bf[0]}" 2>/dev/null
+  assert_eq "... because it now scans itself" "$surv" "$b2"
+
+  # A list that belongs to ANOTHER bridge path must not be adopted, even with a fresh beat
+  # line pointing at it: it would deliver a message from outside this bridge.
+  fb="$(new_bridge)"
+  post "$fb" 420-foreign other "$other"
+  now="$EPOCHREALTIME"; now="${now//[.,]/}"; gen="$now-1"
+  { printf '# watch-bridge-list %s %s\n' "$gen" "$fb"
+    printf '%s\n' "$fb/threads/001-test/msgs/420-foreign.md"
+    printf '# end %s\n' "$gen"; } > "$td/watch-bridge-list-forged"
+  mv -f "$td/watch-bridge-list-forged" "$(printf '%s' "${bf[0]}" | sed 's/-beat-/-list-/')"
+  printf '%s %s %s\n' "$now" "$gen" 1 > "${bf[0]}"
+  sleep 3
+  if grep -q "420-foreign" "$r/$other"; then
+    bad "a list written for another bridge path is not adopted" "$(cat "$r/$other")"
+  else ok "a list written for another bridge path is not adopted"; fi
+  post "$b" 430-still other "$other"
+  wait_for_lines "$r/$other" 3 8
+  if grep -q "430-still" "$r/$other"; then ok "... and the watcher keeps delivering after it"
+  else bad "... and the watcher keeps delivering after it" "$(cat "$r/$other" "$r/$other.err")"; fi
+  kill "$surv" 2>/dev/null; wait "$surv" 2>/dev/null
+
+  # WATCH_BRIDGE_SHARED=0: every watcher scans for itself and leaves no shared files.
+  local td2="$TMPROOT/shared0.$RANDOM"; mkdir -p "$td2"
+  ( export TMPDIR="$td2" WATCH_BRIDGE_SHARED=0 WATCH_BRIDGE_SCAN_INTERVAL=1
+    exec bash "$WATCHER" app ) > "$r/off" 2>&1 & pa=$!
+  sleep 2; kill "$pa" 2>/dev/null; wait "$pa" 2>/dev/null
+  bf=("$td2"/watch-bridge-beat-* "$td2"/watch-bridge-list-*)
+  eval "$ng"
+  assert_eq "WATCH_BRIDGE_SHARED=0 leaves no shared files" "0" "${#bf[@]}"
 }
 
 test_mark() {
@@ -5946,6 +6027,7 @@ STUB
 
 case "${1:-all}" in
   watcher) test_watcher ;;
+  shared) test_shared ;;
   mark) test_mark; test_markrules ;;
   stophook) test_stophook ;;
   orphan) test_orphan ;;
@@ -5985,8 +6067,8 @@ case "${1:-all}" in
   relinkclone) test_relinkclone ;;
   automemory) test_automemory ;;
   clone) test_clone ;;
-  all)     test_watcher; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_linkmemory; test_gitmemory; test_relinkclone; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
-  *) echo "usage: run.sh [watcher|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|linkmemory|gitmemory|relinkclone|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
+  all)     test_watcher; test_shared; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_linkmemory; test_gitmemory; test_relinkclone; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
+  *) echo "usage: run.sh [watcher|shared|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|linkmemory|gitmemory|relinkclone|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
 esac
 
 printf '\n%s\n' "----------------------------------------"

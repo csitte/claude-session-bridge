@@ -27,6 +27,9 @@
 # message addressed `to: <session-id>` (thread slug + sender + file). Intended as the
 # command of the harness Monitor primitive: every line becomes a task notification
 # that re-invokes the idle session.
+# Without [poll-seconds] all watchers of a machine share ONE pass over the bridge folder,
+# every 3 s (see "Shared pass" below). With it, the number is the interval of that pass; a
+# watcher that scans alone then behaves exactly as before.
 #
 # `to:` may be a list (`to: app, app-b`) — then every session named reports it.
 #
@@ -2567,12 +2570,15 @@ once=0
 # remnant: `--status` reports it wrongly, and the next arm cleans it up. Both measured
 # before the flag existed. It sits BEHIND the id, for the same reason as `--once`.
 service=0
+# Whether the interval is given explicitly decides what it means (see "Shared pass" below):
+# given, it is "this often over the bridge" as before; not given, the shared cadence applies.
+poll_explicit=0
 for a in "${@:2}"; do
   case "$a" in
     --once)    once=1 ;;
     --service) service=1 ;;
     -*)        echo "watch-bridge: unknown switch '$a'" >&2; usage ;;
-    *)         poll="$a" ;;
+    *)         poll="$a"; poll_explicit=1 ;;
   esac
 done
 # The interval has to be a number greater than zero. Until 2026-10-09 EVERYTHING unknown
@@ -2582,6 +2588,68 @@ done
 # as if it were running.
 if ! [[ "$poll" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v p="$poll" 'BEGIN { exit !(p > 0) }'; then
   echo "watch-bridge: poll interval must be a number greater than 0, not '$poll'" >&2
+  usage
+fi
+
+# --- Shared pass per machine ----------------------------------------------------------
+#
+# Found on a Windows desktop with a virus scanner: the scanner process sat at about 18 % CPU
+# around the clock, and nearly all of it was us. Every watcher globbed
+# `threads/*/msgs/*.md` every 5 s, and the scanner inspects each of those file system
+# operations. Measured with the I/O counter of the process itself
+# (`Win32_Process.OtherOperationCount`), 130 threads, 1,779 messages:
+#   - one glob pass: about 3,900 operations, i.e. 780/s per watcher; with 12 watchers about
+#     9,400/s -- that accounts for almost all of the scanner's load (10,500/s).
+#   - checking only the 130 `msgs/` folders: about 3,400. Under msys, checking a folder costs
+#     nearly as much as listing it; it saves 13 %.
+#   - native `dir /s /b`: 2,583. Python `os.scandir`: 700, but starting Python per pass costs
+#     more than it saves.
+# So the pass itself can hardly be made cheaper. The lever is HOW MANY watchers make it.
+#
+# Therefore only ONE watcher per machine (strictly: per bridge path and TMPDIR) goes over the
+# bridge folder, every `scan_interval` seconds (default 3). It stores the result locally
+# (`watch-bridge-list-<key>`, temp + mv, so never half written) and then writes a beat line
+# (`watch-bridge-beat-<key>`: time in microseconds, generation, PID). The others read only the
+# beat line (17 operations) and read the list only when the generation has changed. They wake
+# up `grace` seconds (default 0.5) after the next pass is due. Worst case until delivery:
+# scan_interval + grace = 3.5 s; before it was 5 s. Slower than before was explicitly not
+# acceptable.
+#
+# No second process, no service, no election: whoever wrote the beat line last keeps
+# scanning. If it is older than scan_interval + grace, the scanner is gone, and whoever sees
+# that first scans itself. If several see it at once, they scan twice once; the next time
+# only the one whose PID is in the line scans. Scanning twice costs load, never a message.
+#
+# WHY THIS LOSES NOTHING: `seen` still only receives files that were in a COMPLETE pass. A
+# stale list delays, it does not swallow -- whatever it lacks is in the next pass. And a list
+# is only adopted if its pass is younger than the one already held: two scanners whose `mv`s
+# overtake each other cannot throw a reader back to an older state. Every watcher takes its
+# baseline from a pass of its own.
+#
+# If the command line names an interval (`watch-bridge.sh <id> 1`, as the tests do), it is
+# taken as scan_interval -- the old behaviour stays for anyone who asks for it explicitly.
+# WATCH_BRIDGE_SHARED=0 switches sharing off (every watcher scans for itself, as before).
+shared=1
+[[ "${WATCH_BRIDGE_SHARED:-1}" == "0" ]] && shared=0
+if (( poll_explicit )); then scan_interval="$poll"; else scan_interval="${WATCH_BRIDGE_SCAN_INTERVAL:-3}"; fi
+grace="${WATCH_BRIDGE_GRACE:-0.5}"
+if ! [[ "$scan_interval" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! [[ "$grace" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "watch-bridge: WATCH_BRIDGE_SCAN_INTERVAL and WATCH_BRIDGE_GRACE must be numbers, not '$scan_interval' / '$grace'" >&2
+  usage
+fi
+# Seconds as a decimal -> microseconds, without a subprocess (`10#`: leading zeros would be
+# octal otherwise).
+to_us() { # $1 = number, $2 = target variable
+  local s="$1" i f=""
+  i="${s%%.*}"
+  [[ "$s" == *.* ]] && f="${s#*.}"
+  f="${f}000000"
+  printf -v "$2" '%d' "$(( 10#${i:-0} * 1000000 + 10#${f:0:6} ))"
+}
+to_us "$scan_interval" scan_interval_us
+to_us "$grace" grace_us
+if (( scan_interval_us <= 0 )); then
+  echo "watch-bridge: WATCH_BRIDGE_SCAN_INTERVAL must be greater than 0, not '$scan_interval'" >&2
   usage
 fi
 
@@ -2891,7 +2959,14 @@ declare -A retry=()
 # production exactly once, and it is invisible when it happens: the watcher ran, the
 # messages before and after arrived, and the one in between was never reported.
 # Generous by default, because a cold sync client can take minutes to catch up.
-retry_max="${WATCH_BRIDGE_RETRIES:-40}"
+# What is counted is passes, what was meant is a TIME: 40 times 5 s = 200 s. With the shared
+# cadence a pass comes every 3 s, so the default stays at 200 s rather than at 40 passes.
+# With an explicit interval the old number applies.
+if (( poll_explicit )); then
+  retry_max="${WATCH_BRIDGE_RETRIES:-40}"
+else
+  retry_max="${WATCH_BRIDGE_RETRIES:-$(( (200000000 + scan_interval_us - 1) / scan_interval_us ))}"
+fi
 
 # --- The hook: deliver to something that is not a Claude session ---------------------
 #
@@ -3122,7 +3197,9 @@ state_save() {
   [[ -n "$state_file" ]] || return 0
   local tmp="$state_file.$$" f n=0
   local -A cur=()
-  for f in "$bridge"/threads/*/msgs/*.md; do cur["$f"]=1; n=$(( n + 1 )); done
+  # The holdings of the current pass, not a glob of its own: that cost 3,900 file system
+  # operations per delivery, and `list` is the same glob, at most one cycle old.
+  for f in "${list[@]}"; do cur["$f"]=1; n=$(( n + 1 )); done
   if (( n > 0 )); then
     for f in "${!seen[@]}"; do [[ -n "${cur[$f]:-}" ]] && printf '%s\n' "$f"; done > "$tmp" 2>/dev/null
   else
@@ -3166,6 +3243,116 @@ if [[ "${WATCH_BRIDGE_ORPHAN_EXIT:-1}" != "0" && "${parent_pid:-0}" -gt 1 ]] \
   parent_watch=1
 fi
 
+# --- Shared pass: the mechanism (reasons above at `shared`) ---------------------------
+declare -a list=()
+list_gen=""         # generation of the holdings in `list` ("" = none yet)
+list_time=0         # start (microseconds) of the pass `list` comes from
+list_rejected=""    # generation rejected as older: do not read it again every cycle
+role=scanner        # scanner | reader -- only decides when the next pass is due
+anchor_us=0         # time of the beat line the next wake-up refers to
+scan_list=""
+scan_beat=""
+if (( shared )); then
+  scan_key="$(printf '%s' "$bridge" | cksum | tr -cd '0-9')"
+  scan_list="${TMPDIR:-/tmp}/watch-bridge-list-${scan_key}"
+  scan_beat="${TMPDIR:-/tmp}/watch-bridge-beat-${scan_key}"
+  # Leftovers of test bridges and aborted temp files; in operation these are written every 3 s.
+  find "${TMPDIR:-/tmp}" -maxdepth 1 \( -name 'watch-bridge-list-*' -o -name 'watch-bridge-beat-*' \) \
+    -mmin +1440 -delete 2>/dev/null || true
+fi
+
+now_us() { local t="$EPOCHREALTIME"; printf -v "$1" '%s' "${t//[.,]/}"; }
+
+# Go over the bridge folder ourselves and, when shared, store the result for the others.
+# $1 = start (microseconds), $2 = generation currently on disk ("" = none).
+own_pass() {
+  local start="$1" disk="${2:-}" f new old end
+  local -a l=()
+  for f in "$bridge"/threads/*/msgs/*.md; do l+=("$f"); done
+  local IFS=$'\n'
+  new="${l[*]-}"; old="${list[*]-}"
+  IFS=$' \t\n'
+  role=scanner
+  anchor_us="$start"
+  if [[ "$new" == "$old" && -n "$list_gen" ]] && { (( ! shared )) || [[ "$disk" == "$list_gen" ]]; }; then
+    :   # nothing new, and the disk already holds this state: only the beat line
+  else
+    list=("${l[@]}")
+    list_gen="$start-$$"
+    list_time="$start"
+    if (( shared )); then
+      local tmp="$scan_list.$$"
+      if { printf '# watch-bridge-list %s %s\n' "$list_gen" "$bridge"
+           (( ${#list[@]} )) && printf '%s\n' "${list[@]}"
+           printf '# end %s\n' "$list_gen"; } > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$scan_list" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+      else
+        rm -f "$tmp" 2>/dev/null
+      fi
+    fi
+  fi
+  if (( shared )); then
+    # The time in the beat line is the time AFTER storing: readers wake up relative to it,
+    # so the list is already there when they come.
+    now_us end
+    printf '%s %s %s\n' "$end" "$list_gen" "$$" > "$scan_beat" 2>/dev/null
+    anchor_us="$end"
+  fi
+}
+
+# Adopt the stored list. 0 = adopted or deliberately kept, 1 = unusable.
+list_load() {
+  local -a L=()
+  local g z n now
+  { mapfile -t L < "$scan_list"; } 2>/dev/null || return 1
+  n=${#L[@]}
+  (( n >= 2 )) || return 1
+  g="${L[0]#\# watch-bridge-list }"; g="${g%% *}"
+  [[ "${L[0]}" == "# watch-bridge-list $g $bridge" && "${L[n-1]}" == "# end $g" ]] || return 1
+  z="${g%%-*}"
+  [[ "$z" =~ ^[0-9]+$ ]] || return 1
+  # Older than what we hold: keep ours. Unless what we hold lies in the FUTURE -- then the
+  # clock was set back, and without this exception every new list would count as older
+  # until the clock caught up again: a reader deaf for as long as the clock jumped.
+  now_us now
+  if (( z < list_time && list_time <= now )); then list_rejected="$g"; return 0; fi
+  list=("${L[@]:1:n-2}")
+  list_gen="$g"
+  list_time="$z"
+  return 0
+}
+
+# Get the holdings for this pass: read them if someone else scanned recently, scan otherwise.
+fetch_pass() {
+  local now b_time="" b_gen="" b_pid="" age
+  now_us now
+  if (( ! shared || baseline )); then own_pass "$now" ""; return; fi
+  { read -r b_time b_gen b_pid < "$scan_beat"; } 2>/dev/null
+  if ! [[ "$b_time" =~ ^[0-9]+$ && -n "$b_gen" ]]; then own_pass "$now" ""; return; fi
+  age=$(( now - b_time ))
+  if [[ "$b_pid" == "$$" ]] || (( age < 0 || age >= scan_interval_us + grace_us )); then
+    own_pass "$now" "$b_gen"; return
+  fi
+  role=reader
+  anchor_us="$b_time"
+  if [[ "$b_gen" != "$list_gen" && "$b_gen" != "$list_rejected" ]]; then
+    list_load || own_pass "$now" "$b_gen"
+  fi
+}
+
+# Wait until the next pass is due: the scanner one interval after its beat line, a reader
+# one grace period later. Floor 50 ms, so that an arithmetic slip never becomes a busy loop
+# over the bridge folder.
+pause() {
+  local now d max="$(( scan_interval_us + grace_us ))" s
+  now_us now
+  if [[ "$role" == reader ]]; then d=$(( anchor_us + max - now )); else d=$(( anchor_us + scan_interval_us - now )); fi
+  (( d < 50000 )) && d=50000
+  (( d > max )) && d=$max
+  printf -v s '%d.%06d' "$(( d / 1000000 ))" "$(( d % 1000000 ))"
+  sleep "$s"
+}
+
 baseline=1
 state_load && baseline=0
 # `--once` with an unusable mark: the ATTENTION notice above asks for an action, and under
@@ -3187,7 +3374,8 @@ while true; do
   # exit would sit in the output file and be read at the next real delivery -- exactly as quiet
   # as the failure it reports.
   reported=0
-  for f in "$bridge"/threads/*/msgs/*.md; do
+  fetch_pass
+  for f in "${list[@]}"; do
     [[ -n "${seen[$f]:-}" ]] && continue
     # Baseline first, and without reading it: whatever exists at startup belongs to
     # the session's start scan, whether or not it happens to be readable right now.
@@ -3317,7 +3505,8 @@ while true; do
   # Only write on change: the mark changes rarely, and one write per cycle would be
   # work without a return.
   if (( state_dirty )); then
-    state_save; state_touched=$(date -u +%s)
+    # `printf '%(%s)T'` instead of `date`: no subprocess per cycle.
+    state_save; printf -v state_touched '%(%s)T' -1
   else
     # ... but the mtime still has to move. At the next arm it answers "how long was there no
     # watcher here?" -- and if it only advances when a message arrives, it answers "when did
@@ -3331,7 +3520,7 @@ while true; do
     #
     # So touch while idle, but not on every cycle: the interval is large against the poll and
     # small against the age limit.
-    now=$(date -u +%s)
+    printf -v now '%(%s)T' -1
     if (( now - state_touched >= state_touch_every )); then
       [[ -n "$state_file" && -e "$state_file" ]] && touch "$state_file" 2>/dev/null
       state_touched=$now
@@ -3347,5 +3536,5 @@ while true; do
   if (( once )) && (( delivered || reported || once_exit_after_baseline )); then
     exit 0
   fi
-  sleep "$poll"
+  pause
 done

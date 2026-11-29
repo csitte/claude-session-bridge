@@ -8,6 +8,8 @@ tomorrow. The watcher closes that gap.
 **one line per new message addressed to that id**. Armed as a background Bash task with
 `--once` (see "Why a background command and not a Monitor" below), its output reaches the session when the
 task ends — which is exactly when something was delivered — and the session re-arms.
+Only one watcher per machine goes over the bridge folder; the others read its result (see
+"One pass for all watchers of a machine" below).
 
 The bridge folder is resolved from the built-in site paths, or from **`SESSION_BRIDGE_DIR`**
 if that is set — it overrides them and is then binding, and the script refuses to start if the
@@ -106,6 +108,54 @@ invisibility as handing off to a session that is not running.
 
 Whatever is present is reported either way; the warning only says whether the result can be
 trusted yet. For tests, set `SESSION_BRIDGE_DIR` and `WATCH_BRIDGE_SETTLE=0`.
+
+### One pass for all watchers of a machine
+
+**Why.** On a Windows desktop with a virus scanner, the scanner process sat at about 18 % CPU
+around the clock, and nearly all of it came from the watchers: each one globbed
+`threads/*/msgs/*.md` every 5 s, and the scanner inspects every one of those file system
+operations. A measurement of the watcher's own CPU (well under 1 % of a core) did not show
+this; the cost lands in another process.
+
+**Measured** with the I/O counter of the watcher's own process
+(`Win32_Process.OtherOperationCount`), 130 threads, 1,779 messages, 20 passes each:
+
+| Pass | Operations |
+|---|---|
+| glob `threads/*/msgs/*.md` (before) | about 3,900, i.e. 780/s per watcher; 12 watchers about 9,400/s |
+| checking only the 130 `msgs/` folders | about 3,400 -- under msys, checking a folder costs nearly as much as listing it |
+| native `dir /s /b` | 2,583 |
+| Python `os.scandir` | 700, but starting Python per pass costs more than it saves |
+| reading a one-line file (`read < file`) | 17 |
+
+The pass itself can hardly be made cheaper. The lever is **how many watchers make it**.
+
+**Mechanism.** Only one watcher per bridge path and `TMPDIR` goes over the bridge folder,
+every `WATCH_BRIDGE_SCAN_INTERVAL` seconds (default 3). It stores the result locally
+(`${TMPDIR}/watch-bridge-list-<key>`, temp + `mv`) and then writes a beat line
+(`watch-bridge-beat-<key>`: time in microseconds, generation, PID). The others read only the
+beat line, and the list only when the generation has changed. They wake up
+`WATCH_BRIDGE_GRACE` seconds (default 0.5) after the next pass is due.
+- **Who scans:** whoever's PID is in the beat line. If the line is older than interval plus
+  grace, the scanner is gone, and whoever notices first scans itself. If several notice at
+  once, they scan twice once; after that only the one whose PID is in the line. No service,
+  no election, no second process.
+- **Why nothing gets lost:** `seen` only receives files from a complete pass. A stale list
+  delays, it does not swallow. A list is adopted only if its pass is younger than the one
+  held (two `mv`s that overtake each other cannot throw a reader back) -- unless the one held
+  lies in the future, which means the clock was set back. A list whose header names another
+  bridge path is rejected. Every watcher takes its baseline from a pass of its own.
+- **Delivery time:** worst case interval plus grace, i.e. 3.5 s (before: 5 s). In a probe 2.0
+  to 3.9 s, 2.5 s after the scanner was killed.
+- **Measured against a real bridge** (three probe watchers, 30 s): the scanner 1,327
+  operations/s, each reader 17/s. With 12 watchers about 1,500/s instead of 9,400/s.
+- **With an interval on the command line** (`watch-bridge.sh <id> 1`, as the tests run it) the
+  number is taken as the interval of the pass; a watcher that scans alone behaves exactly as
+  before. `WATCH_BRIDGE_SHARED=0` switches sharing off. The retries for a file without a
+  readable header count passes; without an interval the default therefore stays at 200 s
+  rather than at 40 passes.
+- **Takes effect with the next arm.** Running watchers keep the old code in memory; old and
+  new ones run side by side, and only the new ones share.
 
 ### The mark: the watcher's state survives a re-arm
 
