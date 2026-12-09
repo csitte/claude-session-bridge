@@ -770,6 +770,29 @@ test_watcher() {
   if bash "$WATCHER" --fold app 2>/dev/null | grep -q 'Stamp check'; then
     bad "the stamp check skips _archiv/"
   else ok "the stamp check skips _archiv/"; fi
+  # threads/_* (templates and the like) is not folded either. Since the check reads the
+  # mtime of the deciding files only, the header reader's list feeds it, and that list does
+  # include threads/_*: the exclusion is a line of its own now and needs a case of its own
+  # (a mutation removing it stayed green until this one).
+  ( b="$(new_bridge)"; export SESSION_BRIDGE_DIR="$b"; check_safety
+    post_state "$b" _template 2026-01-02T000000Z__other__t1 other app OPEN
+    touch -d '2026-01-01T20:00:00Z' "$b/threads/_template/msgs/2026-01-02T000000Z__other__t1.md"
+    bash "$WATCHER" --fold app 2>/dev/null ) > "$TMPROOT/stamptemplate.txt"
+  if grep -q 'Stamp check' "$TMPROOT/stamptemplate.txt"; then
+    bad "the stamp check skips threads/_*" "$(cat "$TMPROOT/stamptemplate.txt")"
+  else ok "the stamp check skips threads/_*"; fi
+  # A name in the wrong form is the name check's finding, not this one's -- even when its
+  # first 17 characters parse as a stamp that lies ahead of the write time. Without the
+  # form filter the same file would be reported twice, with two different repairs.
+  ( b="$(new_bridge)"; export SESSION_BRIDGE_DIR="$b"; check_safety
+    post_state "$b" 001-mine 2026-01-02T000000Z-other-w1 other app OPEN
+    touch -d '2026-01-01T20:00:00Z' "$b/threads/001-mine/msgs/2026-01-02T000000Z-other-w1.md"
+    bash "$WATCHER" --fold app 2>/dev/null ) > "$TMPROOT/stampform.txt"
+  if grep -q 'Stamp check' "$TMPROOT/stampform.txt"; then
+    bad "a name in the wrong form is left to the name check" "$(cat "$TMPROOT/stampform.txt")"
+  elif grep -q '2026-01-02T000000Z-other-w1' "$TMPROOT/stampform.txt"; then
+    ok "a name in the wrong form is left to the name check"
+  else bad "a name in the wrong form is left to the name check (the name check must list it)" "$(cat "$TMPROOT/stampform.txt")"; fi
   # the threshold: 5 min by default, WATCH_BRIDGE_STAMP_SLACK (seconds) overrides
   post_state "$b" 001-mine 2026-01-01T000200Z__other__s1 other app OPEN     # 2 min ahead of its write time
   touch -d '2026-01-01T00:00:00Z' "$b/threads/001-mine/msgs/2026-01-01T000200Z__other__s1.md"

@@ -368,17 +368,6 @@ kopf_lines() { # -> the raw stream, from the store or fresh
 # (`-printf`) and an awk with mktime/strftime (gawk, mawk >= 1.3.4).
 stamp_hint() {
   local bad n line slack="${WATCH_BRIDGE_STAMP_SLACK:-300}"
-  bad=$( cd "$bridge" 2>/dev/null || exit 0
-         find threads -mindepth 3 -maxdepth 3 -path '*/msgs/*.md' -not -path 'threads/_*' -printf '%T@ %p\n' 2>/dev/null \
-         | tr -d '\r' | grep -E '/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z__[^/]*\.md$' \
-         | TZ=UTC0 awk -v slack="$slack" '
-             { mt = $1 + 0; p = substr($0, index($0, " ") + 1)
-               k = split(p, a, "/"); s = a[k]
-               ts = mktime(substr(s,1,4) " " substr(s,6,2) " " substr(s,9,2) " " substr(s,12,2) " " substr(s,14,2) " " substr(s,16,2))
-               if (ts - mt > slack)
-                 printf "%s|%.1f|%s\n", p, (ts - mt) / 3600, strftime("%Y-%m-%dT%H%M%SZ", mt, 1) }' \
-         | LC_ALL=C sort )
-  [[ -n "$bad" ]] || return 0
   # Only files that STILL DECIDE the fold of their thread are reported: the lexically
   # last file, the last one carrying `sets-status:` or the last one carrying
   # `sets-owner:` — the same three quantities do_fold reads, compared bytewise as
@@ -397,7 +386,25 @@ stamp_hint() {
         ( cd "$bridge/threads" 2>/dev/null || exit 0
           find . -mindepth 3 -maxdepth 3 -path './*/msgs/*.md' 2>/dev/null ) | last_per_thread
       } | LC_ALL=C sort -u )
-  bad=$(printf '%s\n' "$bad" | awk -F'|' 'NR==FNR { d[$0]=1; next } ($1 in d)' <(printf '%s\n' "$deciding") -)
+  # Read the mtime of the deciding files only, not of the whole folder. Until this change,
+  # `find -printf %T@` read the mtime of EVERY message in `threads/` and then threw away
+  # all but the deciding ones. Measured on a machine whose bridge sits on a streamed
+  # (virtual) Google Drive letter: every file access costs about 10 ms there, and this
+  # one step took 21 s of a 68 s fold (2,154 files instead of about 250 deciding ones).
+  # On a mirrored folder it was 0.2 s. Same result, no cache: the set is the same, only
+  # the order of selecting and reading is swapped. `threads/_*` stays excluded as before.
+  # `find` rather than `stat`, so the mtime keeps the same fractional digits.
+  bad=$( cd "$bridge" 2>/dev/null || exit 0
+         printf '%s\n' "$deciding" | grep -v -e '^$' -e '^threads/_' | tr '\n' '\0' \
+         | xargs -0 -r sh -c 'find "$@" -maxdepth 0 -printf "%T@ %p\n"' find 2>/dev/null \
+         | tr -d '\r' | grep -E '/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z__[^/]*\.md$' \
+         | TZ=UTC0 awk -v slack="$slack" '
+             { mt = $1 + 0; p = substr($0, index($0, " ") + 1)
+               k = split(p, a, "/"); s = a[k]
+               ts = mktime(substr(s,1,4) " " substr(s,6,2) " " substr(s,9,2) " " substr(s,12,2) " " substr(s,14,2) " " substr(s,16,2))
+               if (ts - mt > slack)
+                 printf "%s|%.1f|%s\n", p, (ts - mt) / 3600, strftime("%Y-%m-%dT%H%M%SZ", mt, 1) }' \
+         | LC_ALL=C sort )
   [[ -n "$bad" ]] || return 0
 
   # --- annotate archive-ripeness ------------------------------------------------

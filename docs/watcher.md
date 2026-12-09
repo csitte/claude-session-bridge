@@ -1028,6 +1028,10 @@ Three choices, two of them against the first proposal:
   to do. Repair as for the name check: `mv` to the name derived from the write time, which the
   line prints. Cost: one `find -printf` and two `grep -r`, well under a second; needs GNU find
   and an awk with `mktime` (gawk, mawk ≥ 1.3.4). `WATCH_BRIDGE_STAMP_SLACK` (seconds) for tests.
+  **Correction:** "well under a second" held on a mirrored folder only. On a streamed
+  (virtual) Google Drive letter every file access costs about 10 ms, and reading the mtime of
+  all 2,154 messages took 21 s of a 68 s fold. The check now determines the deciding files
+  first (about 250) and reads only their mtime: same set, same output, no cache.
 
 No protocol change: the one-call recipe has been in the protocol for weeks; the check only
 measures whether it was followed.
