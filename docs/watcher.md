@@ -1145,6 +1145,18 @@ as open in the duplicate-number check (the fold trimmed, the check did not), and
 `WATCH_BRIDGE_VERTRITT` (`human, bot`) silently switched the stand-in off — the fold's own
 heading printed the list in exactly that form.
 
+**Eight readers instead of one** (since 09.12.2026). On a streamed cloud drive (Google Drive
+for desktop in streaming mode; "available offline" does not change it) every file waits on
+the drive service, and `kopf_scan` was the biggest item of the fold at 25 to 35 s. Measured
+there over 2,248 messages: one reader 28.0 and 30.5 s, four 14.0 and 12.7 s, eight 11.1 and
+10.7 s, sixteen 10.9 and 10.5 s. On a mirrored drive the process start costs more than the
+reading: eight readers of 50 files each took 1.5 s against 0.9 s, of 300 files each 0.5 s.
+Hence `xargs -P 8 -n 300`. `fflush()` after every line, or awk hands over its buffer in blocks
+and two readers tear a line. The order of the lines is no longer that of `find`; no consumer
+relies on it (the fold, the header-field check, the stamp check and the archive date take the
+greatest file name per thread, the number check sorts by itself). `WATCH_BRIDGE_KOPF_JOBS=1`
+reads with one reader as before; a value that is not a number does the same.
+
 ### The fold names header values that no tool can read
 
 The fold compares bytewise: `status != DONE`, `owner == me`. A value next to that does not

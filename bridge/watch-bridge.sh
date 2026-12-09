@@ -325,15 +325,29 @@ placement_hint() {
 # comment or quotes in a value are a finding for `header_hint`, not a spelling variant
 # (the same line `near_miss` takes for `to:`). Call from `$bridge/threads`. `xargs -r`:
 # with no hits awk must not wait on stdin. CR is stripped (files from Windows writers).
+#
+# Parallel since 09.12.2026: on a streamed cloud drive (Google Drive for desktop in
+# streaming mode) every file waits on the drive service, and the header reader was the
+# biggest item of the fold at 25 to 35 s. Measured there over 2,248 messages: one reader
+# 28.0 / 30.5 s, four 14.0 / 12.7 s, eight 11.1 / 10.7 s, sixteen 10.9 / 10.5 s. On a
+# mirrored drive every process start costs more than the reading: eight readers of 50
+# files each took 1.5 s against 0.9 s, of 300 files each 0.5 s. Hence eight readers of
+# 300 files. Every line is written on its own (`fflush()`): otherwise awk hands over its
+# buffer in blocks, and two readers can tear a line in the middle. The ORDER of the lines
+# is no longer that of `find`; no consumer relies on it (each takes the greatest file
+# name per thread or sorts by itself). `WATCH_BRIDGE_KOPF_JOBS=1` reads with one reader
+# as before.
 kopf_scan() {
+  local jobs="${WATCH_BRIDGE_KOPF_JOBS:-8}"
+  [[ "$jobs" =~ ^[0-9]+$ && "$jobs" -ge 1 ]] || jobs=1
   find . -mindepth 3 -maxdepth 3 -path './*/msgs/*.md' -print0 2>/dev/null \
-  | xargs -0 -r awk '
+  | xargs -0 -r -P "$jobs" -n 300 awk '
       FNR==1 { d=0; o=0; s=0 }
       FNR>15 { nextfile }
       { line=$0; sub(/\r$/, "", line) }
       line ~ /^---[ \t]*$/ { if (++d >= 2) nextfile; next }
-      !o && index(line, "sets-owner:")==1  { o=1; print "O:" FILENAME ":" line }
-      !s && index(line, "sets-status:")==1 { s=1; print "S:" FILENAME ":" line }
+      !o && index(line, "sets-owner:")==1  { o=1; print "O:" FILENAME ":" line; fflush() }
+      !s && index(line, "sets-status:")==1 { s=1; print "S:" FILENAME ":" line; fflush() }
     ' 2>/dev/null
 }
 # The raw stream of the running fold: fold_report stores it once, the checks read it

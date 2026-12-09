@@ -793,6 +793,26 @@ test_watcher() {
   elif grep -q '2026-01-02T000000Z-other-w1' "$TMPROOT/stampform.txt"; then
     ok "a name in the wrong form is left to the name check"
   else bad "a name in the wrong form is left to the name check (the name check must list it)" "$(cat "$TMPROOT/stampform.txt")"; fi
+  # The header reader runs parallel readers of 300 files each (WATCH_BRIDGE_KOPF_JOBS,
+  # default 8). 700 messages make three of them; the fold must see every one, in any
+  # order, and say the same as one reader does. A torn line (two readers writing into
+  # one) loses its owner and changes the count.
+  ( b="$(new_bridge)"; export SESSION_BRIDGE_DIR="$b"; check_safety
+    for i in $(seq 100 799); do
+      st=OPEN; (( i % 7 == 0 )) && st=DONE
+      post_state "$b" "$i-t" "2026-01-01T000000Z__other__p$i" other app "$st"
+    done
+    bash "$WATCHER" --fold app 2>/dev/null > "$TMPROOT/kopfpar.txt"
+    WATCH_BRIDGE_KOPF_JOBS=1 bash "$WATCHER" --fold app 2>/dev/null > "$TMPROOT/kopfseq.txt"
+    WATCH_BRIDGE_KOPF_JOBS=x bash "$WATCHER" --fold app 2>/dev/null > "$TMPROOT/kopfbad.txt" )
+  assert_eq "parallel header readers: the fold lists all 600 open threads of 700" "600" \
+    "$(grep -cE '^[0-9]{3}-t +OPEN' "$TMPROOT/kopfpar.txt")"
+  if cmp -s "$TMPROOT/kopfpar.txt" "$TMPROOT/kopfseq.txt"; then
+    ok "parallel header readers: the fold is byte-identical to one reader"
+  else bad "parallel header readers: the fold is byte-identical to one reader" "$(diff "$TMPROOT/kopfseq.txt" "$TMPROOT/kopfpar.txt" | head -5)"; fi
+  if cmp -s "$TMPROOT/kopfbad.txt" "$TMPROOT/kopfseq.txt"; then
+    ok "WATCH_BRIDGE_KOPF_JOBS that is not a number falls back to one reader"
+  else bad "WATCH_BRIDGE_KOPF_JOBS that is not a number falls back to one reader" "$(diff "$TMPROOT/kopfseq.txt" "$TMPROOT/kopfbad.txt" | head -5)"; fi
   # the threshold: 5 min by default, WATCH_BRIDGE_STAMP_SLACK (seconds) overrides
   post_state "$b" 001-mine 2026-01-01T000200Z__other__s1 other app OPEN     # 2 min ahead of its write time
   touch -d '2026-01-01T00:00:00Z' "$b/threads/001-mine/msgs/2026-01-01T000200Z__other__s1.md"
