@@ -213,8 +213,12 @@ function Get-RunningSessions {
                  Where-Object { $_ -and $_.pid -and $live.ContainsKey([int]$_.pid) } |
                  ForEach-Object {
                      [pscustomobject]@{
-                         Name = ('' + $_.name).ToLower()
-                         Cwd  = ('' + $_.cwd).Replace('\', '/').TrimEnd('/').ToLower()
+                         Name  = ('' + $_.name).ToLower()
+                         Cwd   = ('' + $_.cwd).Replace('\', '/').TrimEnd('/').ToLower()
+                         Label = '' + $_.name
+                         Pid   = [int]$_.pid
+                         Entry = '' + $_.entrypoint
+                         Start = $_.startedAt
                      }
                  })
     } catch { return @() }
@@ -230,14 +234,34 @@ function Get-RunningSessions {
 # Compared whole, never as a prefix: otherwise 'app' counts as running as soon as
 # 'app-product' does.
 function Test-EntryRunning($e, $sessions) {
+    return [bool](Get-EntryBlocker $e $sessions)
+}
+
+# Which session blocks this entry? One line, or $null. The same rule as Test-EntryRunning
+# (which calls here), only with an answer: a desktop-app chat opened in the project folder
+# holds the lock too, and "already running" without a name looks like a false alarm when
+# no terminal window is to be seen. Counterpart in _lib.sh: cc_session_describe.
+function Get-EntryBlocker($e, $sessions) {
     $n = ('' + $e.Name).ToLower()
     $d = ('' + $e.Dir).Replace('\', '/').TrimEnd('/').ToLower()
     $d = $d -replace '^/([a-z])/', '$1:/'
     foreach ($s in $sessions) {
-        if ($d -and $s.Cwd -eq $d) { return $true }
-        if ($n -and $s.Name -eq $n) { return $true }
+        $why = $null
+        if ($d -and $s.Cwd -eq $d) { $why = 'same folder' }
+        elseif ($n -and $s.Name -eq $n) { $why = 'same name' }
+        if (-not $why) { continue }
+        $wo = switch ($s.Entry) { 'claude-desktop' { 'desktop app, ' } 'cli' { 'terminal, ' }
+                                  '' { '' } default { $s.Entry + ', ' } }
+        $since = ''
+        try {
+            if ($s.Start) {
+                $since = ', since ' + [DateTimeOffset]::FromUnixTimeMilliseconds([long]$s.Start).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
+            }
+        } catch { }
+        $label = if ($s.Label) { $s.Label } else { 'unnamed' }
+        return ('session "' + $label + '" (' + $wo + 'pid ' + $s.Pid + $since + '), ' + $why)
     }
-    return $false
+    return $null
 }
 
 # Updates ONLY the RUN markers (item texts) — checkboxes and selection stay untouched.
@@ -336,7 +360,14 @@ $btnOne.Add_Click({
         -ArgumentList @('-w', 'min', '-o', 'ConfirmExit=no', '-h', 'error',
                         '--Title', ('"Start ' + $name + '"'),
                         '-e', '/usr/bin/bash', '-lc', ('"' + $bashCmd + '"'))
-    $status.Text = "  Starting '$name' ..."
+    # Display only, not a second decision: whether it starts is cc_launch's call. This
+    # just names WHO blocks according to the registry (see Get-EntryBlocker).
+    $who = Get-EntryBlocker $script:Conf.Entries[$list.SelectedIndex] (Get-RunningSessions)
+    if ($who) {
+        $status.Text = "  '$name' is already running - not started. Blocked by $who. End that one first."
+    } else {
+        $status.Text = "  Starting '$name' ..."
+    }
 })
 
 $btnToggle.Add_Click({

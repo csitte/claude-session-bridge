@@ -3210,6 +3210,33 @@ test_launcher() {
   assert_eq "after a reboot (no claude alive) nothing counts"        "not"     "$(run liveproj /d/work/liveproj '')"
   assert_eq "the injected pid list decides, not the file"            "running" "$(run deadproj /d/work/deadproj 4242)"
   assert_eq "no registry at all -> not running (start proceeds)"     "not"     "$(run liveproj /d/work/liveproj 1717 "$TMPROOT/none.$RANDOM")"
+
+  # WHO blocks is named, not just THAT something does. Real case: a desktop-app chat opened
+  # in the project folder, under a name of its own, held the lock -- "already running" with
+  # no terminal window in sight read as a false alarm.
+  printf '{"pid":2323,"cwd":"D:\\\\work\\\\deskproj","name":"Folder comparison deskproj","entrypoint":"claude-desktop","startedAt":1797184289726}' \
+    > "$cfg/sessions/desk.json"
+  who() { # $1=name $2=dir [$3 $4 = a second query in the same shell] -> CC_RUNNING_WHO, time masked
+    ( export CLAUDE_CONFIG_DIR="$cfg" CC_LIVE_PIDS=$'1717\n2323'
+      # shellcheck source=/dev/null
+      source "$ROOT/launcher/_lib.sh"
+      cc_session_running "$1" "$2"
+      [[ -n "${3:-}" ]] && cc_session_running "$3" "$4"
+      printf '%s' "$CC_RUNNING_WHO" | sed -E 's/, since [0-9-]+ [0-9:]+/, since T/' )
+  }
+  assert_eq "the blocker is named: label, origin, pid, start, reason" \
+    'session "Folder comparison deskproj" (desktop app, pid 2323, since T), same folder' \
+    "$(who deskproj /d/work/deskproj)"
+  assert_eq "an entry without entrypoint and start still names name and pid" \
+    'session "liveproj" (pid 1717), same name' "$(who liveproj /d/work/elsewhere)"
+  assert_eq "no match leaves it empty"                               "" "$(who other /d/work/none)"
+  assert_eq "a miss after a hit clears the previous answer"          "" "$(who liveproj /d/work/liveproj other /d/work/none)"
+  local existing="$TMPROOT/blk.$RANDOM"; mkdir -p "$existing"
+  assert_eq "cc_launch prints the blocker next to [running]" "1" \
+    "$( ( export CLAUDE_CONFIG_DIR="$cfg" CC_LIVE_PIDS=1717 CC_NO_PULL=1 CC_FORCE=0
+          # shellcheck source=/dev/null
+          source "$ROOT/launcher/_lib.sh"
+          cc_launch "liveproj|$existing" 2>&1 >/dev/null ) | grep -c 'Blocked by session "liveproj" (pid 1717), same name' )"
 }
 
 # --------------------------------------------------------------------------

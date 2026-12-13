@@ -15,6 +15,11 @@ commit it names will say why.
 ## Unreleased
 
 ### Changed
+- **The launcher names the session that blocks a start.** `[running] app: ...` is now
+  followed by `Blocked by session "<name>" (desktop app|terminal, pid N, since <time>),
+  same folder|same name.` The session manager shows the same in its status bar. A desktop-app
+  chat opened on a project folder blocks that project's start, and without the name it
+  looked like a false alarm. The rule for what counts as running is unchanged.
 - **One pass over the bridge folder per machine instead of one per watcher.** Only one
   watcher globs `threads/*/msgs/*.md` (every 3 s); the others read its list from `$TMPDIR`
   and check a one-line beat file. With 12 watchers on a desktop with a virus scanner this

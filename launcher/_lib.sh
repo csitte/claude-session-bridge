@@ -248,9 +248,29 @@ cc_live_claude_pids() {
   ps -W 2>/dev/null | awk 'NR > 1 && $NF ~ /[\/\\]claude(\.exe)?$/ { print $4 }'
 }
 
+# cc_session_describe — one line about the registry entry that blocks the start.
+# The guard can be right and still look wrong: a Claude desktop-app chat opened in the
+# project folder holds the lock, and "already running" then reads as a false alarm to
+# anyone who sees no terminal window for it. So name WHO blocks: name, origin, pid, start
+# time. The comparison itself is unchanged.
+cc_session_describe() { # $1 = registry file, $2 = pid, $3 = name -> one line on stdout
+  local ep st wo="" when=""
+  ep="$(grep -oE '"entrypoint":"[^"]*"' "$1" | head -1 | cut -d'"' -f4)"
+  st="$(grep -oE '"startedAt":[0-9]+' "$1" | head -1 | cut -d: -f2)"
+  case "$ep" in
+    claude-desktop) wo="desktop app" ;;
+    cli)            wo="terminal" ;;
+    *)              wo="$ep" ;;
+  esac
+  [[ -n "$st" ]] && when="$(date -d "@$(( st / 1000 ))" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+  printf 'session "%s" (%spid %s%s)' "${3:-unnamed}" "${wo:+$wo, }" "$2" "${when:+, since $when}"
+}
+
+# On a match sets CC_RUNNING_WHO (cc_session_describe plus the reason), otherwise empty.
 cc_session_running() { # $1 = name, $2 = directory (msys path) -> 0 = already running
-  local want_name="$1" want_dir="$2" f n c win pid pids
+  local want_name="$1" want_dir="$2" f n c win pid pids label why
   local dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+  CC_RUNNING_WHO=""
   [[ -d "$dir" ]] || return 1
 
   # Canonicalise first, then convert -- the same rule as in cc_memory_state and
@@ -271,11 +291,20 @@ cc_session_running() { # $1 = name, $2 = directory (msys path) -> 0 = already ru
     # A dead pid is a leftover entry and does not count. No pid field: same.
     pid="$(grep -oE '"pid":[0-9]+' "$f" | head -1 | cut -d: -f2)"
     [[ -n "$pid" ]] && grep -qx "$pid" <<<"$pids" || continue
-    n="$(grep -oE '"name":"[^"]*"' "$f" | head -1 | cut -d'"' -f4 | tr 'A-Z' 'a-z')"
+    label="$(grep -oE '"name":"[^"]*"' "$f" | head -1 | cut -d'"' -f4)"
+    n="$(printf '%s' "$label" | tr 'A-Z' 'a-z')"
     c="$(grep -oE '"cwd":"[^"]*"' "$f" | head -1 | cut -d'"' -f4 \
          | awk '{ gsub(/\\\\/,"/"); print tolower($0) }' | tr -s '/' | sed 's|/$||')"
-    [[ -n "$c" && "$c" == "$win" ]] && return 0
-    [[ -n "$n" && "$n" == "$(printf '%s' "$want_name" | tr 'A-Z' 'a-z')" ]] && return 0
+    why=""
+    if [[ -n "$c" && "$c" == "$win" ]]; then
+      why="same folder"
+    elif [[ -n "$n" && "$n" == "$(printf '%s' "$want_name" | tr 'A-Z' 'a-z')" ]]; then
+      why="same name"
+    fi
+    if [[ -n "$why" ]]; then
+      CC_RUNNING_WHO="$(cc_session_describe "$f" "$pid" "$label"), $why"
+      return 0
+    fi
   done
   return 1
 }
@@ -1047,6 +1076,7 @@ cc_launch() {
   # window on the same project for a quick job on the side.
   if [[ "${CC_FORCE:-0}" != "1" ]] && cc_session_running "$name" "$dir"; then
     echo "[running] $name: a session is already running in '$dir' — not started again." >&2
+    [[ -n "${CC_RUNNING_WHO:-}" ]] && echo "          Blocked by $CC_RUNNING_WHO. End it, or use --force." >&2
     return 2
   fi
 

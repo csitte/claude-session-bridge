@@ -471,6 +471,13 @@ as a substring (`app` is contained in `app-product`). `cc_launch` returns its ow
 "already running": that is the normal case on a second run and must not keep the starter
 console open as an error; `--force` starts anyway.
 
+**It names who blocks.** Any Claude session whose `cwd` is the project folder holds the
+lock — including a chat in the Claude desktop app opened on that folder under a name of
+its own. The guard is right then, but "already running" with no terminal window in sight
+reads as a false alarm. So the `[running]` line is followed by the blocker:
+`Blocked by session "Folder comparison app" (desktop app, pid 4711, since 2026-12-13 18:51), same folder.`
+The session manager shows the same line in its status bar (`Get-EntryBlocker`).
+
 **Not the mintty window title.** The title belongs to the *window*, not the session, and
 `exec bash` keeps the window open after claude exits — measured once: 16 windows, 15
 sessions.
