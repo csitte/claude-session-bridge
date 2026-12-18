@@ -4241,6 +4241,117 @@ PS1
 }
 
 # --------------------------------------------------------------------------
+# close-cc-sessions.ps1: the fifth line names what still runs
+# --------------------------------------------------------------------------
+#
+# The script closes mintty windows. A background session has none, and one kept running for a
+# day while the script said "Done". The fifth line reads the session registry and names every
+# session that is still alive -- and terminates none of them.
+test_closesessions() {
+  head_ "close-cc-sessions: sessions that survive closing are named"
+  local closeps="$ROOT/launcher/close-cc-sessions.ps1" W
+  W="$(mktemp -d "$TMPROOT/closesess.XXXXXX")"
+
+  # Structural half, everywhere: the line must not be able to kill, and both ways out of the
+  # script must pass it -- the early "no window found" return is the very case it was built for.
+  local body
+  body="$(awk '/^function Get-RunningSessions/ {p=1} /^if \(\$RemnantsOnly\)/ {p=0} p' "$closeps")"
+  if [[ -n "$body" ]] && ! printf '%s\n' "$body" | grep -qE 'Stop-Target|taskkill|Stop-Process'; then
+    ok "the fifth line contains no kill"
+  else bad "the fifth line contains no kill" "$(printf '%s\n' "$body" | grep -nE 'Stop-Target|taskkill|Stop-Process')"; fi
+  local nowin early last done_
+  nowin="$(grep -n 'No Claude remote-control windows found' "$closeps" | head -1 | cut -d: -f1)"
+  early="$(grep -n '^    Show-RunningSessions ' "$closeps" | head -1 | cut -d: -f1)"
+  last="$(grep -n '^Show-RunningSessions ' "$closeps" | tail -1 | cut -d: -f1)"
+  done_="$(grep -n 'Done. You can shut the machine down now' "$closeps" | head -1 | cut -d: -f1)"
+  if [[ -n "$nowin" && -n "$early" && "$early" -gt "$nowin" && "$early" -le $((nowin + 5)) ]]; then
+    ok "... it also runs when there was no window to close"
+  else bad "... it also runs when there was no window to close" "nowin=$nowin call=$early"; fi
+  if [[ -n "$last" && -n "$done_" && "$last" -lt "$done_" ]]; then
+    ok "... and before the script says 'Done'"
+  else bad "... and before the script says 'Done'" "call=$last done=$done_"; fi
+
+  # Executable half, Windows only: the registry is redirected through USERPROFILE, the
+  # processes behind it are real. A copy of sleep.exe under the name claude.exe stands in for
+  # a session -- the line asks the process table for that name, so nothing less would do.
+  if ! has_inventory || [[ ! -r /proc/$$/winpid ]]; then
+    printf '  skip no PowerShell or no winpid -- the registry reading cannot be exercised here\n'
+    return 0
+  fi
+  local sleepexe; sleepexe="$(command -v sleep)"
+  cp "$sleepexe" "$W/claude.exe" 2>/dev/null || cp "$sleepexe.exe" "$W/claude.exe"
+  "$W/claude.exe" 120 & local fp=$!
+  # Wait for the exec: right after the fork the winpid is still the forked bash's, and it
+  # changes when sleep takes over (read too early, the pid named a process already gone).
+  local wp="" exe="" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    { read -r exe < "/proc/$fp/exename"; } 2>/dev/null
+    # msys shows the name without its extension.
+    [[ "$exe" == */claude || "$exe" == */claude.exe ]] && { read -r wp < "/proc/$fp/winpid"; } 2>/dev/null && break
+    sleep 0.2
+  done
+  local start
+  start="$(powershell.exe -NoProfile -NonInteractive -Command \
+    "(Get-CimInstance Win32_Process -Filter 'ProcessId=$wp').CreationDate.ToFileTimeUtc()" 2>/dev/null | tr -d '\r')"
+  if [[ -z "$wp" || ! "$start" =~ ^[0-9]+$ ]]; then
+    bad "the stand-in claude.exe is in the process table" "winpid=$wp start=$start"
+    kill "$fp" 2>/dev/null; return 0
+  fi
+  ok "the stand-in claude.exe is in the process table"
+  local self; read -r self < "/proc/$$/winpid"
+
+  local home reg; home="$W/home"; reg="$home/.claude/sessions"; mkdir -p "$reg"
+  # No backslash and no quote in any value -- the entries are built with printf.
+  entry() { # $1=file $2=pid $3=procStart|- $4=kind $5=entrypoint $6=name
+    if [[ "$3" == - ]]; then
+      printf '{"pid":%s,"cwd":"C:/probe/%s","kind":"%s","entrypoint":"%s","name":"%s"}' "$2" "$6" "$4" "$5" "$6" > "$reg/$1.json"
+    else
+      printf '{"pid":%s,"procStart":"%s","cwd":"C:/probe/%s","kind":"%s","entrypoint":"%s","name":"%s"}' "$2" "$3" "$6" "$4" "$5" "$6" > "$reg/$1.json"
+    fi
+  }
+  check() {
+    USERPROFILE="$(cygpath -w "$home")" powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -File "$(cygpath -w "$closeps")" -SessionCheck 2>&1 | tr -d '\r'
+  }
+  local out lines
+
+  out="$(check)"
+  if printf '%s\n' "$out" | grep -qx '  none' && ! printf '%s\n' "$out" | grep -q 'PID'; then
+    ok "an empty registry: 'none'"
+  else bad "an empty registry: 'none'" "$out"; fi
+
+  entry 1 "$wp" "$start" bg cli zz-background
+  entry 2 "$wp" "$((start + 100000000))" bg cli reused-pid
+  entry 3 3999996 "$start" bg cli dead-pid
+  entry 4 "$self" - bg cli other-program
+  entry 5 "$wp" "$((start + 9000000))" interactive claude-desktop aa-desktop
+  entry 6 "$wp" - interactive cli mm-window
+  printf '{"pid": 12, "cwd": "C:/x"' > "$reg/broken.json"
+  out="$(check)"
+  lines="$(printf '%s\n' "$out" | sed -n 's/^  - \([^ ]*\)  (PID [0-9]*, \(.*\))  .*$/\1=\2/p' | paste -sd'|' -)"
+  assert_eq "live entries are named with their kind, sorted; dead pid, reused pid, another program and a broken file are not" \
+    "aa-desktop=desktop-app chat|mm-window=session in an open window|zz-background=background session, no window" "$lines"
+  if printf '%s\n' "$out" | grep -q "(PID $wp, background session, no window)  C:/probe/zz-background"; then
+    ok "... with pid and folder"
+  else bad "... with pid and folder" "$out"; fi
+  assert_eq "... and the command that ends background sessions, once" "1" \
+    "$(printf '%s\n' "$out" | grep -c 'claude daemon stop --any')"
+  if printf '%s\n' "$out" | grep -qiE 'ConvertFrom-Json|exception|CategoryInfo'; then
+    bad "... and the broken file raises no error" "$out"
+  else ok "... and the broken file raises no error"; fi
+
+  rm -f "$reg"/*.json
+  entry 5 "$wp" "$start" interactive claude-desktop aa-desktop
+  out="$(check)"
+  if printf '%s\n' "$out" | grep -q 'desktop-app chat' && ! printf '%s\n' "$out" | grep -q 'daemon'; then
+    ok "without a background session the daemon command is not offered"
+  else bad "without a background session the daemon command is not offered" "$out"; fi
+
+  kill "$fp" 2>/dev/null; wait "$fp" 2>/dev/null
+  unset -f entry check
+}
+
+# --------------------------------------------------------------------------
 # link-memory: profile memory -> repo, linked
 # --------------------------------------------------------------------------
 
@@ -6132,13 +6243,14 @@ case "${1:-all}" in
   isync) test_isync ;;
   reap) test_reap ;;
   unknownarm) test_unknownarm ;;
+  closesessions) test_closesessions ;;
   linkmemory) test_linkmemory ;;
   gitmemory) test_gitmemory ;;
   relinkclone) test_relinkclone ;;
   automemory) test_automemory ;;
   clone) test_clone ;;
-  all)     test_watcher; test_shared; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_linkmemory; test_gitmemory; test_relinkclone; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
-  *) echo "usage: run.sh [watcher|shared|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|linkmemory|gitmemory|relinkclone|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
+  all)     test_watcher; test_shared; test_mark; test_markrules; test_stophook; test_orphan; test_hook; test_drop; test_handover; test_selftree; test_coverage; test_checkout; test_numbers; test_new_thread; test_new_message; test_header; test_install; test_launcher; test_resume; test_pull; test_clone; test_autostart; test_addedrepos; test_instructions; test_isync; test_reap; test_unknownarm; test_closesessions; test_linkmemory; test_gitmemory; test_relinkclone; test_stamp; test_automemory; test_ruleparity; test_lineendings; test_inventory_ids; test_commands; test_linkcommands; test_linkskills; test_canonicalise; test_indexrename; test_movesnotice; test_secondmachine ;;
+  *) echo "usage: run.sh [watcher|shared|mark|coverage|checkout|numbers|newthread|new_message|header|install|launcher|resume|pull|clone|autostart|addedrepos|instructions|isync|reap|unknownarm|closesessions|linkmemory|gitmemory|relinkclone|automemory|stamp|ruleparity|lineendings|inventoryids|commands|linkcommands|linkskills|canonicalise|all]" >&2; exit 64 ;;
 esac
 
 printf '\n%s\n' "----------------------------------------"

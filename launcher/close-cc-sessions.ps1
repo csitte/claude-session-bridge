@@ -20,10 +20,13 @@
 # line and leaves the starter window and the watchers alone (reason below).
 # -WatcherCheck: only shows which bridge watcher would stay and which would go, with the
 # reason. Nothing is terminated. This is how you verify the watcher line on the live table.
+# -SessionCheck: only shows which Claude sessions the registry says are running, with their
+# kind. Nothing is terminated. This is how you verify the fifth line (see below).
 
 param(
     [switch]$RemnantsOnly,
     [switch]$WatcherCheck,
+    [switch]$SessionCheck,
     [datetime]$Since = (Get-Date),
     [string]$Pattern = 'remote-control'
 )
@@ -225,8 +228,84 @@ function Get-WatcherVerdicts {
     return $out
 }
 
+# Fifth line: whatever still runs after closing is NAMED.
+#
+# This script only sees mintty windows. A background session ('kind: bg' in the registry) has
+# none: its top process is 'claude.exe daemon run', detached from every terminal. Observed in
+# practice: someone closed "all sessions", and one background session kept running for a day
+# -- six processes, about 700 MB -- while this script said 'Done'. The same holds for a
+# desktop-app chat opened on a project folder, and for a session in a window the launcher did
+# not open.
+#
+# NOTHING is terminated here -- a session without a window may be in the middle of its work,
+# and whether it should end is a human's call. The handle is in the message:
+# 'claude daemon stop --any' shuts the daemon down together with its background sessions
+# (measured: six of six processes gone, registry entry gone).
+#
+# The source is the registry ~/.claude/sessions/<pid>.json, the same one the launcher's
+# duplicate-start guard reads. An entry only counts with a LIVE process: the name has to be
+# claude.exe, and where the registry carries 'procStart' (the FILETIME of the process start)
+# it has to match the process table. The name alone is not enough: the desktop app has a
+# dozen processes called Claude.exe, so a reused pid easily lands on that name again.
+# Measured on twelve sessions: procStart and CreationDate.ToFileTimeUtc() differ by at most
+# nine ticks (under a microsecond), on PS 5.1 and 7 alike -- the registry counts in 100 ns,
+# the process table delivers microseconds. Demanding equality would therefore be wrong; the
+# comparison allows two seconds of slack.
+#
+# LIMIT: a session WITHOUT a registry entry is invisible to this line.
+function Get-RunningSessions {
+    $out = @()
+    $files = @(Get-ChildItem (Join-Path $env:USERPROFILE '.claude\sessions\*.json') -ErrorAction SilentlyContinue)
+    foreach ($d in $files) {
+        $j = $null
+        try { $j = Get-Content -LiteralPath $d.FullName -Raw | ConvertFrom-Json } catch { $j = $null }
+        if (-not $j -or -not $j.pid) { continue }
+        $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$j.pid) -ErrorAction SilentlyContinue
+        if (-not $p -or $p.Name -ne 'claude.exe') { continue }
+        $expected = 0L
+        if ($j.procStart -and [long]::TryParse([string]$j.procStart, [ref]$expected)) {
+            if ([Math]::Abs($p.CreationDate.ToFileTimeUtc() - $expected) -gt 20000000) { continue }
+        }
+        $background = ([string]$j.kind -eq 'bg')
+        $kind = 'session in an open window'
+        if ($background) { $kind = 'background session, no window' }
+        elseif ([string]$j.entrypoint -eq 'claude-desktop') { $kind = 'desktop-app chat' }
+        $name = '(unnamed)'
+        if ($j.name) { $name = [string]$j.name }
+        $out += [pscustomobject]@{ Pid = [int]$j.pid; Name = $name; Kind = $kind; Background = $background; Folder = [string]$j.cwd }
+    }
+    return $out
+}
+
+# The message for it. The normal case stays silent: if nothing runs any more, no line appears.
+# $waitSec: a gently closed window is gone before its claude.exe ends. Without the grace
+# period a session that is just leaving would be listed as 'still running'.
+function Show-RunningSessions([string]$head, [int]$waitSec) {
+    $rest = @(Get-RunningSessions)
+    $until = (Get-Date).AddSeconds($waitSec)
+    while ($rest.Count -gt 0 -and (Get-Date) -lt $until) {
+        Start-Sleep -Milliseconds 500
+        $rest = @(Get-RunningSessions)
+    }
+    if ($rest.Count -eq 0) { return }
+    if ($head) { Write-Host $head -ForegroundColor Yellow }
+    foreach ($s in ($rest | Sort-Object Name)) {
+        Write-Host ("  - {0}  (PID {1}, {2})  {3}" -f $s.Name, $s.Pid, $s.Kind, $s.Folder) -ForegroundColor Yellow
+    }
+    if (@($rest | Where-Object { $_.Background }).Count -gt 0) {
+        Write-Host "    This command ends background sessions:  claude daemon stop --any" -ForegroundColor Yellow
+    }
+}
+
 if ($RemnantsOnly) {
     Remove-WindowRemnants $Since $true
+    return
+}
+
+if ($SessionCheck) {
+    Write-Host "Running Claude sessions according to the registry (nothing is terminated):" -ForegroundColor Cyan
+    if (@(Get-RunningSessions).Count -eq 0) { Write-Host "  none" }
+    else { Show-RunningSessions "" 0 }
     return
 }
 
@@ -247,6 +326,9 @@ $targets = Get-CimInstance Win32_Process -Filter "Name='mintty.exe'" |
 
 if (-not $targets) {
     Write-Host "No Claude remote-control windows found." -ForegroundColor Yellow
+    # Fifth line here as well: this is exactly the case it was built for -- every window
+    # already closed, and a session without a window still running.
+    Show-RunningSessions "But Claude sessions are still running (this script only closes the launcher's windows):" 0
     return
 }
 
@@ -400,6 +482,10 @@ if ($cands.Count -gt 0) {
 # two seconds have passed by now (the third line's Start-Sleep); measured, all links of a
 # chain appear within the same second as the taskkill.
 Remove-WindowRemnants $scriptStart $false
+
+# Fifth line (function and reasoning above). It runs with -Pattern too: it terminates
+# nothing, and only that way can this call site be checked against a probe window.
+Show-RunningSessions "Claude sessions still running (this script only closes the launcher's windows):" 5
 
 if ($script:Failures.Count -gt 0) {
     Write-Host ""

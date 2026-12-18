@@ -539,6 +539,20 @@ sessions are not disturbed. As a third step it measures the orphaned `conhost.ex
 over a three-second delta and kills the ones that spin: killing the windows is exactly the
 moment that leak is born (see [watcher.md](watcher.md#a-third-line-orphaned-consoles--reap)).
 
+**It names what is still running afterwards.** The script only sees mintty windows. A
+background session (`kind: bg` in the registry, top process `claude.exe daemon run`) has none
+— one kept running for a day here, six processes and about 700 MB, while the script said
+"Done". The same goes for a desktop-app chat opened on a project folder and for a session in a
+window the launcher did not open. At the end, and also when it finds no window to close, the
+script therefore reads `~/.claude/sessions/*.json` and prints one yellow line per live session:
+name, pid, kind, folder. **It terminates none of them.** For background sessions the command
+is in the message: `claude daemon stop --any`. An entry only counts with a live process — the
+name must be `claude.exe` and the registry's `procStart` must match the start time in the
+process table (two seconds of slack), because the desktop app alone has a dozen processes of
+that name and a reused pid lands there easily. If nothing runs any more, the line is silent.
+`-SessionCheck` shows the same list without closing anything. A session without a registry
+entry is invisible to it.
+
 **It closes gently first and forces only what does not respond.** `taskkill` without `/F`
 sends the window a `WM_CLOSE` — the click on its X. mintty passes that on as `SIGHUP`, claude
 and the shell end on their own, and nothing is left behind. The script used to go straight to

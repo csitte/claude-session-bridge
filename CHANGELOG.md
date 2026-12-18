@@ -38,6 +38,13 @@ commit it names will say why.
 - **`--fold` names messages outside `msgs/`** (`Placement:`). Watcher, push and fold read
   only `threads/<topic>/msgs/`; a message placed next to that folder reached nobody and no
   check saw it. Attachments without a header stay silent. See `docs/watcher.md`.
+- **`close-cc-sessions.ps1` names the sessions that are still running.** It only closes
+  mintty windows, so a background session (`kind: bg`, no window), a desktop-app chat on a
+  project folder or a session in a hand-opened terminal survived it unnoticed while it said
+  "Done". It now reads the session registry at the end, and also when it finds no window,
+  and prints one line per live session; for background sessions the line names
+  `claude daemon stop --any`. It terminates none of them. `-SessionCheck` shows the list
+  without closing anything. See `docs/launcher.md`.
 
 ### Fixed
 - **Arming again ends an orphaned script of the same id.** `--status` named it `ORPHANED`
