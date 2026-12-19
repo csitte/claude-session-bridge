@@ -47,6 +47,16 @@ commit it names will say why.
   without closing anything. See `docs/launcher.md`.
 
 ### Fixed
+- **A delivering watcher is no longer called a remnant when Claude Code hands its command
+  over on stdin.** Claude Code (seen with 2.1.351) sometimes starts the shell of a Bash call
+  ahead of time; `watch-bridge.sh` is then not in that shell's command line, which is what
+  every reader looked for. `--status` said `REMNANT (silent) -- session IS RUNNING, unarmed`
+  for sessions that delivered (6 of 15 on one machine), the next arm would have reaped the
+  delivering watcher, and `close-cc-sessions.ps1 -WatcherCheck` marked it `kill`. The verdict
+  now follows the process chain from the script's shell to `claude.exe`, and the sign of life
+  (`watch-bridge-alive-<id>-<key>`) gained two lines, `shell=` and `script=`, for the
+  launcher script. Watchers already running keep the old one-line file until they re-arm.
+  See `docs/watcher.md`, "A wrapper whose command line does not name its command".
 - **Arming again ends an orphaned script of the same id.** `--status` named it `ORPHANED`
   since 2026-11-26, but the next arm left it running: it is seconds old, so the remnant
   filter spared it, and next to an id-less arm nothing was cleared at all. Now every arm

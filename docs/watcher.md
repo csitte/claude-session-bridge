@@ -827,6 +827,61 @@ sign of life for the Stop hook; and the fold's arm reminder stayed silent. As wi
 only a process that still carries `watch-bridge.sh` in its command line at that moment is
 ended. Without `/proc` there is no verdict, and nothing changes.
 
+### A wrapper whose command line does not name its command
+
+Claude Code (seen with 2.1.351) sometimes starts the shell of a Bash call ahead of time and
+hands the command over on stdin. The command line of that shell is then the same for every
+command (`bash -c "(( BASH_VERSINFO[0] * 100 + ... read -r -N ..."`), and `watch-bridge.sh`
+is not in it. Every reader recognised the wrapper by exactly that string. On one machine
+`--status` called 6 of 15 sessions `REMNANT (silent) -- session IS RUNNING, unarmed` while
+all six delivered, the next arm would have reaped the delivering watcher as a remnant, and
+`close-cc-sessions.ps1 -WatcherCheck` marked the six watchers `kill`. Which form the harness
+uses changes from call to call, so learning a third spelling would have held until the
+fourth.
+
+The question is no longer "is the command in the command line" but the one that matters:
+**does the shell of this script hang below a live `claude.exe`?**
+
+- `mark_script_readers` starts from the script. The edge script to shell exists in msys only
+  (`/proc/<pid>/ppid`, `winpid`); the edges shell, starter, `claude.exe` exist on the Windows
+  side only (`winpar` rows of the inventory). If the chain stands, the script gets `L` and
+  the shell a `wrapper` row with `under-claude` 1, so `--status`, `delivery_state` and
+  `handle_existing` judge it like any other wrapper.
+- **An edge counts only if the parent is not younger than the child.** Windows reuses pids;
+  whoever got the pid after the real parent died is younger. The `claudepid` row therefore
+  carries the age in field 4 (0 means unknown, and the edge then counts as it does for the
+  other wrappers). At most six steps.
+- **If the chain does not stand, nothing changes** (verdict `0`). A watcher started by hand
+  in a terminal also has a shell without `watch-bridge.sh` in its command line; `V` would
+  hand it to the next arm to be ended.
+- A shell that is in the inventory as an id-less arm stays with `resolve_unknown_arms`.
+  Nothing is invented for it here.
+
+**The sign of life has three lines** (`alive_write`), for readers without `/proc`:
+
+```
+<msys pid of the script>    read by the Stop hook, and only this one (head -1)
+shell=<Windows pid>         the msys shell of the script
+script=<Windows pid>        the script itself
+```
+
+`close-cc-sessions.ps1` is PowerShell and cannot see the edge from the script to its shell.
+So the script says itself which shell it hangs on, and the reader checks it against its own
+process table: the named script is the process in question; the shell is alive, is a
+`bash.exe` and not younger than the script; a chain of `bash.exe` leads from it to
+`claude.exe` with no parent younger than its child. An arm that steps aside writes the three
+lines for its predecessor. Without `/proc` both values stay empty and the old rule applies.
+
+**Transition.** A running watcher has the old code in memory and writes line 1 only.
+`--status` is right at once, because it reads the chain itself. `close-cc-sessions.ps1` needs
+the lines: until every session has re-armed once, `-WatcherCheck` may still mark such a
+watcher `kill`. Re-arming is enough.
+
+**What this does not cover.** If a later version also breaks the Windows chain between the
+shell and `claude.exe`, the chain does not stand and the false alarm returns. Before telling
+anyone that a session is unarmed, look in a second place (the session's transcript shows
+whether the watcher's report was queued).
+
 ### Telling the middle state apart from the harmless one
 
 Until recently `--status` could not actually distinguish those two rows. It sees watcher

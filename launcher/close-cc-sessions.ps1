@@ -170,6 +170,50 @@ function Resolve-ArmId([string]$cmd, [int]$claudePid, [hashtable]$cwdByPid) {
     return $null
 }
 
+# Does a live session read what this watcher reports? A second way next to the command line
+# of the wrapper.
+#
+# Claude Code (seen with 2.1.351) sometimes starts the shell of a background command ahead of
+# time and hands the command over on stdin. Its command line then holds no 'watch-bridge.sh',
+# the session never got into $aktiv, and -WatcherCheck called the watchers of LIVE sessions
+# 'end -- no live session'. A run with -Pattern would have ended them.
+#
+# On the Windows side there is no edge from the script to its shell (see Resolve-ArmId). The
+# watcher knows its shell, though, and writes it into its sign of life
+# (%TEMP%\watch-bridge-alive-<id>-<key>: line 1 its msys pid, then 'shell=<pid>' and
+# 'script=<pid>', both Windows pids). The file is believed only as far as the process table
+# confirms it:
+#   - 'script' is exactly THIS process (a file left behind does not count),
+#   - 'shell' is alive, is a bash.exe and not younger than the script (Windows reuses pids;
+#     whoever got the pid after the shell died is younger),
+#   - a chain of bash.exe leads from the shell to a claude.exe, and no parent is younger than
+#     its child.
+# A watcher of an older version writes line 1 only; the old rule applies to it.
+function Test-ShellUnderClaude($w, [string]$id, [hashtable]$byId) {
+    $pattern = '^watch-bridge-alive-' + [regex]::Escape($id) + '-\d+$'
+    $files   = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter ('watch-bridge-alive-' + $id + '-*') -ErrorAction SilentlyContinue |
+                 Where-Object { -not $_.PSIsContainer -and $_.Name -match $pattern })
+    foreach ($d in $files) {
+        $text = ''
+        try { $text = [string](Get-Content -LiteralPath $d.FullName -Raw -ErrorAction Stop) } catch { continue }
+        if ($text -notmatch '(?m)^shell=(\d+)\s*$') { continue }
+        $hp = [int]$Matches[1]
+        if ($text -notmatch '(?m)^script=(\d+)\s*$') { continue }
+        if ([int]$Matches[1] -ne [int]$w.ProcessId) { continue }
+        $h = $byId[$hp]
+        if (-not $h -or $h.Name -ne 'bash.exe' -or $h.CreationDate -gt $w.CreationDate) { continue }
+        $x = $h; $n = 0
+        while ($n -lt 6) {
+            $e = $byId[[int]$x.ParentProcessId]
+            if (-not $e -or $e.CreationDate -gt $x.CreationDate) { break }
+            if ($e.Name -eq 'claude.exe') { return $true }
+            if ($e.Name -ne 'bash.exe') { break }
+            $x = $e; $n++
+        }
+    }
+    return $false
+}
+
 # Which bridge watcher stays and which goes -- ONE function for the run and for
 # -WatcherCheck, so the check shows the very verdict the run executes.
 $script:rx = "watch-bridge\.sh'?\s+'?([A-Za-z0-9._][A-Za-z0-9._-]*)"   # 1st char without "-": otherwise options like --status match
@@ -221,6 +265,7 @@ function Get-WatcherVerdicts {
         # '(unknown)' and killed it in the middle of a session's start ritual.
         elseif ($w.CommandLine -match "watch-bridge\.sh'?\s+'?--") { $reason = 'one-off call, not an arm' }
         elseif ($aktiv -contains $id) { $reason = 'session alive' }
+        elseif (Test-ShellUnderClaude $w $id $byId) { $reason = 'session alive' }
         elseif ($undetermined -gt 0) { $reason = ('{0} wrapper(s) with an undeterminable id are running -- not guessing' -f $undetermined) }
         else { $verdict = 'kill'; $reason = 'no live session' }
         $out += [pscustomobject]@{ Pid = [int]$w.ProcessId; Id = $id; Verdict = $verdict; Reason = $reason }

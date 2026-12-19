@@ -907,7 +907,7 @@ numbers_report() {
 # watchers in `status_report`:
 #   spinner   orphaned conhost.exe WITH sustained load     -> field `under-claude` = percent
 #   zombie    orphaned conhost.exe WITHOUT load            -> field `under-claude` = percent
-#   claudepid a live claude.exe                            -> fields 4-6 unused
+#   claudepid a live claude.exe                            -> field 4 = age, 5-6 unused
 #
 # Cached, because the inventory is a full scan over every process (a few hundred on a
 # laptop, seconds on a slow one). `--status` used to fetch it TWICE -- once for the
@@ -1025,7 +1025,10 @@ resolve_unknown_arms() {
 #   L  = its wrapper is under claude.exe -- a session reads what it reports.
 #   V  = orphaned: no wrapper (msys parent 1), or one whose chain does not lead to
 #        claude.exe. Nobody reads what it reports.
-#   0  = not determined (no /proc, process gone, wrapper not in the inventory) -- as before.
+#   0  = not determined (no /proc, process gone, wrapper neither in the inventory nor below
+#        claude.exe) -- as before.
+# `L` also holds for a shell the inventory does NOT know, if its Windows chain leads to
+# claude.exe (the reason stands at that place below).
 # The path is the one `resolve_unknown_arms` takes, in the other direction:
 #   Windows pid of the script -> msys pid -> msys parent -> its Windows pid
 #   -> the `wrapper` row with that pid and its `under-claude`.
@@ -1055,12 +1058,18 @@ mark_script_readers() {
   fi
 
   local kind id pid age under started
-  local -A sc=() wunder=()
+  local -A sc=() wunder=() wpar=() walter=() calter=() unk=()
   for line in "${lines[@]}"; do
     IFS='|' read -r kind id pid age under started <<< "$line"
     case "$kind" in
-      script)  sc[$pid]=1 ;;
-      wrapper) wunder[$pid]=$under ;;
+      script)    sc[$pid]=1 ;;
+      wrapper)   wunder[$pid]=$under ;;
+      # For the wrapper whose command line does not name its command (below): the Windows
+      # edges of every bash.exe, the live claude.exe with their age, and the id-less arms
+      # (those stay with `resolve_unknown_arms`).
+      winpar)    [[ -n "${pid:-}" ]] && { wpar[$pid]=$under; walter[$pid]=${age:-0}; } ;;
+      claudepid) [[ -n "${pid:-}" ]] && calter[$pid]=${age:-0} ;;
+      unknown)   [[ -n "${pid:-}" ]] && unk[$pid]=1 ;;
     esac
   done
 
@@ -1080,7 +1089,29 @@ mark_script_readers() {
     fi
   done
 
-  local urteil pw
+  # --- The wrapper whose command line does not name its command -------------------------
+  # Claude Code (seen with 2.1.351) sometimes starts the shell of a Bash call AHEAD of time
+  # and hands the command over on stdin. Its command line is then the same for every command
+  # (`bash -c "(( BASH_VERSINFO[0] * 100 + ... read -r -N ..."`), `watch-bridge.sh` is not in
+  # it, and the inventory does not know it as a wrapper. In the field `--status` called 6 of
+  # 15 sessions "REMNANT (silent) -- session is RUNNING, unarmed" while all six delivered,
+  # and the next arm would have reaped the delivering watcher as a remnant.
+  #
+  # This is the third new spelling of a wrapper, and no further form is learned. The question
+  # is no longer "is the command in the command line" but the one that matters: does the msys
+  # shell of this script hang below a live claude.exe? /proc gives the edge script -> shell
+  # (above); the edges shell -> starter -> claude.exe exist on the Windows side (`winpar`).
+  # If the chain stands, the script gets `L` and the shell a `wrapper` row with `under-claude`
+  # 1 -- so `--status`, `delivery_state` and `handle_existing` apply the same rule as for
+  # any other wrapper.
+  #
+  # If it does NOT stand, nothing changes (verdict 0): a watcher started by hand in a terminal
+  # also has a shell without `watch-bridge.sh` in its command line, and `V` would hand it to
+  # the next arm to be ended. An edge counts only if the parent is not younger than the child
+  # (Windows reuses pids); for claude.exe only when the inventory names its age (0 = unknown,
+  # then the edge counts as it does for the other wrappers).
+  local urteil pw x p n kette
+  local -a extra=()
   for line in "${lines[@]}"; do
     if [[ "$line" != script\|* ]]; then printf '%s\n' "$line"; continue; fi
     IFS='|' read -r kind id pid age under started <<< "$line"
@@ -1094,11 +1125,29 @@ mark_script_readers() {
         pw=${win_of[$pp]:-}
         if [[ -n "$pw" && -n "${wunder[$pw]+x}" ]]; then
           if [[ "${wunder[$pw]}" == 1 ]]; then urteil=L; else urteil=V; fi
+        elif [[ -n "$pw" && -z "${unk[$pw]+x}" && -n "${wpar[$pw]+x}" ]]; then
+          x=$pw; n=0; kette=0
+          while [[ $n -lt 6 && -n "${wpar[$x]+x}" ]]; do
+            p=${wpar[$x]}
+            if [[ -n "${calter[$p]+x}" ]]; then
+              [[ "${calter[$p]}" -eq 0 || "${calter[$p]}" -ge "${walter[$x]}" ]] && kette=1
+              break
+            fi
+            [[ -n "${wpar[$p]+x}" && "${walter[$p]}" -ge "${walter[$x]}" ]] || break
+            x=$p; n=$((n+1))
+          done
+          if [[ $kette -eq 1 ]]; then
+            urteil=L
+            extra+=("wrapper|$id|$pw|${walter[$pw]}|1|$started")
+            wunder[$pw]=1          # a second script below the same shell: the branch above
+          fi
         fi
       fi
     fi
     printf 'script|%s|%s|%s|%s|%s\n' "$id" "$pid" "$age" "$urteil" "$started"
   done
+  [[ ${#extra[@]} -gt 0 ]] && printf '%s\n' "${extra[@]}"
+  return 0
 }
 
 # --- Taking the own process tree out of the inventory ------------------------------
@@ -1424,7 +1473,9 @@ foreach ($p in $cands) {
 # opens for it is a possible ConPTY leak -- and the process tree is already here.
 # One call less per `--status`.
 foreach ($p in $all.Values) {
-  if ($p.Name -eq 'claude.exe') { 'claudepid|-|{0}|0|0|' -f $p.ProcessId }
+  # Field 4 carries the age: `mark_script_readers` uses it to check that the claude.exe at the
+  # end of a chain is not younger than the shell below it.
+  if ($p.Name -eq 'claude.exe') { 'claudepid|-|{0}|{1}|0|' -f $p.ProcessId, [int]($now - $p.CreationDate).TotalSeconds }
 }
 PS_INV
 )
@@ -2488,9 +2539,29 @@ alive_adopt() { # $1 = Windows PID of the delivering script
   [[ -n "$b" && -n "${1:-}" ]] || return 0
   for d in /proc/[0-9]*; do
     [[ "$(cat "$d/winpid" 2>/dev/null)" == "$1" ]] || continue
-    printf '%s\n' "${d#/proc/}" > "$(alive_path "$me" "$b")" 2>/dev/null
+    alive_write "${d#/proc/}" "$(alive_path "$me" "$b")"
     return 0
   done
+  return 0
+}
+# The sign of life, three lines:
+#   <msys pid of the script>    read by the Stop hook, and only this one (`head -1`)
+#   shell=<Windows pid>         the msys shell of the script, its parent in /proc
+#   script=<Windows pid>        the script itself
+# Lines two and three are for readers WITHOUT /proc, such as `close-cc-sessions.ps1`
+# (PowerShell). They have to know whether a live session reads what the script reports, and
+# used to look for `watch-bridge.sh` in the command line of the wrapper. Since Claude Code
+# may hand the command over on stdin it no longer stands there (`mark_script_readers`), and on
+# the Windows side there is no edge from the script to its shell. So the script says itself
+# which shell it hangs on; whether that one stands below a live claude.exe, the reader checks
+# against its own process table. Without /proc (Linux, CI) both values stay empty, and the
+# reader falls back to the old rule.
+alive_write() { # $1 = msys pid of the script, $2 = file
+  local s="" pp="" h=""
+  { read -r s < "/proc/$1/winpid"; } 2>/dev/null
+  { read -r pp < "/proc/$1/ppid"; } 2>/dev/null
+  if [[ "$pp" =~ ^[0-9]+$ && "$pp" -gt 1 ]]; then { read -r h < "/proc/$pp/winpid"; } 2>/dev/null; fi
+  printf '%s\nshell=%s\nscript=%s\n' "$1" "$h" "$s" > "$2" 2>/dev/null
   return 0
 }
 
@@ -3096,7 +3167,7 @@ fi
 # leftover after `kill -9` does no harm, `--stop-hook` checks the PID.
 alive_file="$(alive_path "$me" "$bridge")"
 if (( ! service )); then
-  printf '%s\n' "$$" > "$alive_file" 2>/dev/null || true
+  alive_write "$$" "$alive_file"
   # The final file first, then the provisional one goes: the hook always sees one of them.
   [[ -n "$arming_file" && "$(head -1 "$arming_file" 2>/dev/null)" == "$$" ]] && rm -f "$arming_file"
   trap '[[ "$(head -1 "$alive_file" 2>/dev/null)" == "$$" ]] && rm -f "$alive_file"' EXIT

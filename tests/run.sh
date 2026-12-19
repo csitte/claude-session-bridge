@@ -1816,6 +1816,8 @@ test_stophook() {
     bash "$WATCHER" app 1 --once > "$r/out" 2> "$r/err" & local pid=$!
     sleep 3
     printf '%s' "$(hook "$proj" false)" > "$r/during"
+    cat "$tdir"/watch-bridge-alive-app-* > "$r/alive" 2>/dev/null
+    { read -r wp < "/proc/$(head -1 "$r/alive")/winpid"; } 2>/dev/null; printf '%s' "${wp:-}" > "$r/alivewin"
     post "$sb" 2026-01-02T000000Z__other__h2 other app
     sleep 3
     kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ) >/dev/null 2>&1
@@ -1824,6 +1826,18 @@ test_stophook() {
   if grep -q 'h2' "$r/out"; then ok "... the watcher delivered and ended (--once)"; else bad "... the watcher delivered and ended" "[$(cat "$r/out")]"; fi
   if ! ls "$tdir"/watch-bridge-alive-app-* >/dev/null 2>&1; then ok "... and its exit removed the sign of life"
   else bad "... and its exit removed the sign of life" "$(ls "$tdir")"; fi
+  # The sign of life has three lines: the msys pid for the hook, then the shell and the
+  # script as Windows pids for readers without /proc (`close-cc-sessions.ps1`). Where msys
+  # is not underneath (Linux) both values stay empty -- the lines are there all the same.
+  assert_eq "sign of life: three lines -- pid, shell=, script=" "3 shell= script=" \
+    "$(wc -l < "$r/alive" | tr -d ' ') $(sed -n '2p' "$r/alive" | grep -o '^shell=') $(sed -n '3p' "$r/alive" | grep -o '^script=')"
+  if [[ -s "$r/alivewin" ]]; then
+    assert_eq "sign of life: script= is the Windows pid of the watcher" "script=$(cat "$r/alivewin")" "$(sed -n '3p' "$r/alive")"
+    if sed -n '2p' "$r/alive" | grep -qE '^shell=[0-9]+$'; then ok "sign of life: shell= names a Windows pid"
+    else bad "sign of life: shell= names a Windows pid" "$(cat "$r/alive")"; fi
+  else
+    printf '  skip no msys /proc -- the Windows pids of the sign of life cannot be checked here\n'
+  fi
   if ! ls "$tdir"/watch-bridge-arming-app-* >/dev/null 2>&1; then ok "... and no provisional sign of life is left behind"
   else bad "... and no provisional sign of life is left behind" "$(ls "$tdir")"; fi
 
@@ -4193,6 +4207,86 @@ STUB
     ok "orphan fold: a wrapper next to an orphan is a remnant, not a delivery"
   else bad "orphan fold: a wrapper next to an orphan is a remnant, not a delivery" "$out"; fi
 
+  # --- the wrapper whose command line does not name its command --------------------
+  # Claude Code may start the shell of a Bash call ahead of time and hand the command over
+  # on stdin. The command line of that shell holds no `watch-bridge.sh`, so the inventory
+  # yields the script alone -- and in the field `--status` called six delivering sessions
+  # unarmed. The verdict now follows the process chain: script -> msys parent (/proc) ->
+  # starter -> claude.exe (`winpar` rows). 9101/601 is such a shell below starter 600 below
+  # claude.exe 40; 9102/602 the script.
+  rm -rf "$W/proc"; mkdir -p "$W/proc"
+  mkproc 9101 601 1    bash -c '(( BASH_VERSINFO[0] * 100 )) && read -r -N 5 x'
+  mkproc 9102 602 9101 bash /x/watch-bridge.sh shared --once
+  local inv_std=$'script|shared|602|400|0|09-01 10:05'
+  local chain=$'winpar|-|602|400|999|\nwinpar|-|601|401|600|\nwinpar|-|600|401|40|'
+
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then ok "stdin wrapper: a shell below claude.exe makes the script deliver"
+  else bad "stdin wrapper: a shell below claude.exe makes the script deliver" "$out"; fi
+  if printf '%s\n' "$out" | grep -qE 'REMNANT|ORPHANED|SHELL without'; then bad "stdin wrapper: ... and nothing calls it a remnant" "$out"
+  else ok "stdin wrapper: ... and nothing calls it a remnant"; fi
+  assert_eq "stdin wrapper: ... in exactly one row" "1" "$(printf '%s\n' "$out" | grep -c '^shared ')"
+  : > "$log"
+  out="$(arm_as shared)"
+  if printf '%s\n' "$out" | grep -q 'already delivering (PID 602)'; then ok "stdin wrapper arm: the next arm steps aside for it"
+  else bad "stdin wrapper arm: the next arm steps aside for it" "$out"; fi
+  assert_eq "stdin wrapper arm: ... and ends nothing" "" "$(cat "$log")"
+
+  # An inventory that does not name the age of claude.exe (0) still counts the edge.
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|40|0|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then ok "stdin wrapper: claude.exe without an age still counts"
+  else bad "stdin wrapper: claude.exe without an age still counts" "$out"; fi
+
+  # Controls, and the reason the cases above can go red: the same processes, and each time
+  # the chain does NOT stand. Then nothing changes -- a remnant, reaped as before.
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "stdin wrapper control: a chain that does not end at claude.exe is a remnant"
+  else bad "stdin wrapper control: a chain that does not end at claude.exe is a remnant" "$out"; fi
+  : > "$log"
+  arm_as shared >/dev/null
+  assert_eq "stdin wrapper control: ... and the arm reaps it as before" "-Id 602" "$(cat "$log")"
+
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|40|100|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "stdin wrapper control: a claude.exe younger than the shell (reused pid) does not count"
+  else bad "stdin wrapper control: a claude.exe younger than the shell (reused pid) does not count" "$out"; fi
+
+  mk_stub "$inv_std"$'\nwinpar|-|601|401|600|\nwinpar|-|600|300|40|\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "stdin wrapper control: a starter younger than the shell does not count"
+  else bad "stdin wrapper control: a starter younger than the shell does not count" "$out"; fi
+
+  mk_stub "$inv_std"$'\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "stdin wrapper control: without parent edges it is a remnant as before"
+  else bad "stdin wrapper control: without parent edges it is a remnant as before" "$out"; fi
+
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC=0 wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "stdin wrapper control: without /proc it is a remnant as before"
+  else bad "stdin wrapper control: without /proc it is a remnant as before" "$out"; fi
+
+  # A shell that is an id-less arm stays with `resolve_unknown_arms`: two ids below it, so
+  # nothing is resolved and nothing is invented.
+  mkproc 9103 603 9101 bash /x/watch-bridge.sh other
+  mk_stub "$inv_std"$'\n'"$chain"$'\nunknown|600|601|401|1|09-01 10:05\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -q 'without a determinable session id' &&
+     ! printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then
+    ok "stdin wrapper: an id-less arm stays reported, nothing is invented for it"
+  else bad "stdin wrapper: an id-less arm stays reported, nothing is invented for it" "$out"; fi
+  rm -rf "$W/proc/9103"
+
+  # A script without an msys parent is ORPHANED as before, whatever the Windows edges say.
+  mkproc 9102 602 1 bash /x/watch-bridge.sh shared --once
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|40|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*ORPHANED'; then ok "stdin wrapper: a script without an msys parent stays ORPHANED"
+  else bad "stdin wrapper: a script without an msys parent stays ORPHANED" "$out"; fi
+
   # PowerShell half: the id classification itself, against a synthetic process table.
   if ! has_inventory; then
     printf '  skip no PowerShell -- the id classification cannot be exercised here\n'
@@ -4238,6 +4332,17 @@ PS1
   # puts the `-` back before anyone else reads the row.
   assert_eq "classification: literal and path-ful resolve, path-less becomes 'unknown', one-shot is ignored" \
     "script|app|111|300|0 unknown|40|222|300|1 wrapper|app|112|300|1 wrapper|shared|223|300|1" "$out"
+
+  # The `claudepid` row carries the age of the claude.exe in field 4. `mark_script_readers`
+  # needs it to tell a real parent from a reused pid; the stubs above hand it in by hand, so
+  # only this case sees whether the inventory really writes it (a mutation that put 0 there
+  # stayed green until this one).
+  block="$(awk '/^# --- Live claude.exe/ {p=1} /^PS_INV$/ {p=0} p' "$WATCHER")"
+  printf '%s\n' "$block" > "$W/claudepid.ps1"
+  out="$( CLASSIFY="$(cygpath -w "$W/claudepid.ps1" 2>/dev/null || printf '%s' "$W/claudepid.ps1")" \
+          powershell.exe -NoProfile -NonInteractive -File "$(cygpath -w "$W/idfix.ps1" 2>/dev/null || printf '%s' "$W/idfix.ps1")" \
+          2>&1 | tr -d '\r' | paste -sd' ' - )"
+  assert_eq "inventory: the claudepid row names the age of the claude.exe" "claudepid|-|40|300|0|" "$out"
 }
 
 # --------------------------------------------------------------------------
@@ -4247,10 +4352,78 @@ PS1
 # The script closes mintty windows. A background session has none, and one kept running for a
 # day while the script said "Done". The fifth line reads the session registry and names every
 # session that is still alive -- and terminates none of them.
+# The watcher line of close-cc-sessions.ps1 spares the watcher of a live session. It used to
+# recognise that session by `watch-bridge.sh` in the command line of the wrapper; since Claude
+# Code may hand the command over on stdin, the watchers of live sessions were marked 'kill'.
+# `Test-ShellUnderClaude` reads the shell from the watcher's sign of life and believes it only
+# as far as the process table confirms it. Checked here against a synthetic table: 40 is a
+# claude.exe, 600 the starter below it, 601 the msys shell, 602 the script.
+closewatcher_cases() { # $1 = the script, $2 = a scratch directory
+  local closeps="$1" W="$2" a b c out
+  a="$(grep -n 'elseif (\$aktiv -contains \$id)' "$closeps" | head -1 | cut -d: -f1)"
+  b="$(grep -n 'elseif (Test-ShellUnderClaude \$w \$id \$byId)' "$closeps" | head -1 | cut -d: -f1)"
+  c="$(grep -n 'elseif (\$undetermined -gt 0)' "$closeps" | head -1 | cut -d: -f1)"
+  if [[ -n "$a" && -n "$b" && -n "$c" && "$b" -gt "$a" && "$b" -lt "$c" ]]; then
+    ok "watcher line: the sign of life is asked before a watcher is marked 'kill'"
+  else bad "watcher line: the sign of life is asked before a watcher is marked 'kill'" "aktiv=$a shell=$b undetermined=$c"; fi
+  if ! has_inventory; then
+    printf '  skip no PowerShell -- the shell check cannot be exercised here\n'
+    return 0
+  fi
+  cat > "$W/shellfix.ps1" <<'PS1'
+$src = [System.IO.File]::ReadAllText($env:CLOSEPS)
+$m = [regex]::Match($src, '(?ms)^function Test-ShellUnderClaude\(.*?^\}')
+if (-not $m.Success) { 'BAD function not found'; exit 1 }
+Invoke-Expression $m.Value
+$tmp = $env:FIXTMP
+$env:TMP = $tmp; $env:TEMP = $tmp
+$t = Get-Date
+function Tab([int]$shellAge = 100, [int]$starterAge = 100, [int]$starterParent = 40) {
+    $b = @{}
+    function P($id, $par, $name, $age) { $b[[int]$id] = [pscustomobject]@{ ProcessId = $id; ParentProcessId = $par; Name = $name; CreationDate = $t.AddSeconds(-$age) } }
+    P 40 1 'claude.exe' 500; P 41 1 'explorer.exe' 500; P 45 40 'claude.exe' 400; P 46 40 'cmd.exe' 450
+    P 600 $starterParent 'bash.exe' $starterAge; P 601 600 'bash.exe' $shellAge; P 602 9999 'bash.exe' 99
+    return $b
+}
+function Sign([string]$name, [string]$text) { Get-ChildItem $tmp | Remove-Item -Force; if ($name) { [System.IO.File]::WriteAllText((Join-Path $tmp $name), $text) } }
+function Case([string]$name, [bool]$want, [hashtable]$tab) {
+    $got = [bool](Test-ShellUnderClaude $tab[602] 'app' $tab)
+    if ($got -eq $want) { "OK  $name" } else { "BAD $name (got $got)" }
+}
+$good = "2786823`nshell=601`nscript=602`n"
+Sign 'watch-bridge-alive-app-123' $good;                          Case 'a shell below claude.exe: the session is alive' $true (Tab)
+Sign '' '';                                                       Case 'no sign of life: no' $false (Tab)
+Sign 'watch-bridge-alive-app-123' "2786823`n";                    Case 'line 1 only (older watcher): no' $false (Tab)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=`nscript=`n";   Case 'empty values: no' $false (Tab)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=601`nscript=600`n"; Case 'the file names another script: no' $false (Tab)
+Sign 'watch-bridge-alive-app-x-123' $good;                        Case 'the sign of life of another id: no' $false (Tab)
+Sign 'watch-bridge-alive-app-123' $good;                          Case 'a shell younger than the script: no' $false (Tab -shellAge 50)
+Sign 'watch-bridge-alive-app-123' $good;                          Case 'a starter younger than the shell: no' $false (Tab -starterAge 60)
+Sign 'watch-bridge-alive-app-123' $good;                          Case 'a chain that does not end at claude.exe: no' $false (Tab -starterParent 41)
+Sign 'watch-bridge-alive-app-123' $good;                          Case 'a chain through a foreign process: no' $false (Tab -starterParent 46)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=45`nscript=602`n"; Case 'the shell is no bash.exe: no' $false (Tab)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=777`nscript=602`n"; Case 'the shell is not alive: no' $false (Tab)
+PS1
+  mkdir -p "$W/fixtmp"
+  out="$( CLOSEPS="$(cygpath -w "$closeps" 2>/dev/null || printf '%s' "$closeps")" \
+          FIXTMP="$(cygpath -w "$W/fixtmp" 2>/dev/null || printf '%s' "$W/fixtmp")" \
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+            -File "$(cygpath -w "$W/shellfix.ps1" 2>/dev/null || printf '%s' "$W/shellfix.ps1")" 2>&1 | tr -d '\r' )"
+  assert_eq "watcher line: all twelve cases of the shell check ran" "12" "$(printf '%s\n' "$out" | grep -cE '^(OK|BAD) ')"
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "OK  "*)  ok  "watcher line: ${line#OK  }" ;;
+      "BAD "*)  bad "watcher line: ${line#BAD }" "$out" ;;
+    esac
+  done <<< "$out"
+}
+
 test_closesessions() {
   head_ "close-cc-sessions: sessions that survive closing are named"
   local closeps="$ROOT/launcher/close-cc-sessions.ps1" W
   W="$(mktemp -d "$TMPROOT/closesess.XXXXXX")"
+  closewatcher_cases "$closeps" "$W"
 
   # Structural half, everywhere: the line must not be able to kill, and both ways out of the
   # script must pass it -- the early "no window found" return is the very case it was built for.
