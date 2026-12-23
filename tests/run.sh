@@ -4451,6 +4451,21 @@ test_closesessions() {
     printf '  skip no PowerShell or no winpid -- the registry reading cannot be exercised here\n'
     return 0
   fi
+  # SAFETY RAIL: this half STARTS the script, and the script closes windows. It may only run
+  # with a switch it binds; an unknown switch would be accepted silently and the script would
+  # close every Claude window on the machine -- which happened once, when the suite was pointed
+  # at a variant whose check switch had another name. So the script must declare -SessionCheck
+  # and carry [CmdletBinding()] right above its param block (then any unknown switch fails
+  # with exit 1 instead of running). Missing either: refuse, do not start it.
+  local before_param
+  before_param="$(grep -B1 '^param(' "$closeps" | head -1 | tr -d '\r')"
+  if [[ "$before_param" != '[CmdletBinding()]' ]] ||
+     ! awk '/^param\(/ {p=1} p {print} p && /^\)/ {exit}' "$closeps" | tr -d '\r' | grep -qE '^ *\[switch\]\$SessionCheck,? *$'; then
+    bad "REFUSING to start close-cc-sessions.ps1: it needs [CmdletBinding()] above param() and a -SessionCheck switch" \
+        "line above param: [$before_param]"
+    return 0
+  fi
+  ok "safety rail: the script binds -SessionCheck and refuses unknown switches"
   local sleepexe; sleepexe="$(command -v sleep)"
   cp "$sleepexe" "$W/claude.exe" 2>/dev/null || cp "$sleepexe.exe" "$W/claude.exe"
   "$W/claude.exe" 120 & local fp=$!

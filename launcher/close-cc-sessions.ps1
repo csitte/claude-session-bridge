@@ -23,6 +23,13 @@
 # -SessionCheck: only shows which Claude sessions the registry says are running, with their
 # kind. Nothing is terminated. This is how you verify the fifth line (see below).
 
+# [CmdletBinding()] is deliberate. Without it PowerShell accepts an unknown switch silently
+# (it ends up in $args), and the script runs as usual -- it closes every Claude window. That
+# happened once: a test passed a switch this version did not know, and every session on the
+# machine was closed. Now an unknown switch fails before anything happens (measured on
+# PowerShell 5.1 and 7: exit 1). Do not remove it; tests/run.sh refuses to start the script
+# without it.
+[CmdletBinding()]
 param(
     [switch]$RemnantsOnly,
     [switch]$WatcherCheck,
