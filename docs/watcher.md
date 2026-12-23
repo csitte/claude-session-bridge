@@ -857,7 +857,8 @@ The question is no longer "is the command in the command line" but the one that 
 - A shell that is in the inventory as an id-less arm stays with `resolve_unknown_arms`.
   Nothing is invented for it here.
 
-**The sign of life has three lines** (`alive_write`), for readers without `/proc`:
+**The sign of life has three lines** (`alive_write`), for readers without `/proc` (a fourth,
+`claude=`, since the next section):
 
 ```
 <msys pid of the script>    read by the Stop hook, and only this one (head -1)
@@ -881,6 +882,39 @@ watcher `kill`. Re-arming is enough.
 shell and `claude.exe`, the chain does not stand and the false alarm returns. Before telling
 anyone that a session is unarmed, look in a second place (the session's transcript shows
 whether the watcher's report was queued).
+
+### The session names itself: `CLAUDE_PID`
+
+The feature the paragraph above asks for exists: **Claude Code passes `CLAUDE_PID` to every
+Bash tool call**, the Windows pid of the session. Measured: it equalled the `pid` in the
+session's registry entry and stood in the environment of its running watcher. The watcher
+inherits it, whichever way the harness started its shell.
+
+- **Fourth line of the sign of life**, `claude=<Windows pid>` (`alive_write`; `claude_pid_of`
+  reads `/proc/<pid>/environ`). Empty without `/proc` or without the variable.
+- **`mark_script_readers` asks for it before the chain.** If the script's shell is not an
+  id-less arm, its `CLAUDE_PID` is a live `claudepid` row and that process is not younger
+  than the script, the session reads its watcher: `L`, and the shell gets `under-claude` 1
+  (an existing `wrapper` row is raised, not duplicated). **A dead `CLAUDE_PID` does not
+  produce `V`**: the case falls back to the old rule, so no arm ends a watcher the old rule
+  would have spared.
+- **`close-cc-sessions.ps1`** asks `claude=` after checking the shell: a live `claude.exe`
+  that is not younger than the script means a reader. Otherwise the chain applies as before.
+- **The Stop hook** used to check only that some watcher lived for the id. That could be the
+  leftover of a dead session, and the new session stayed unarmed without the hook noticing.
+  Now a watcher reassures it only if its `CLAUDE_PID` is this session (the `pid` of the
+  registry entry, falling back to `$CLAUDE_PID`) or is still alive (`kill -0 -W`, 0.04 s on
+  Windows). A watcher without a readable pid reassures it as before.
+
+**Faster, too: the session list in one awk.** `session_inventory` used to start about 14
+processes per registry file; a time profile (`bash -x` with `EPOCHREALTIME` in `PS4`) put it
+at 9 of 15 seconds of a `--status` with 16 sessions. One awk now reads all files, with the
+same rules, listed in a comment above it. Measured with 14 sessions: `--status` 13.6 s to
+3.9 s, `--sessions` 11.8 s to 3.4 s, output unchanged.
+
+**Transition.** Running watchers keep the old code and write three lines; for them
+`close-cc-sessions.ps1` uses the chain as before. `--status` and the Stop hook read
+`CLAUDE_PID` at once, from the environment of the running script.
 
 ### Telling the middle state apart from the harmless one
 

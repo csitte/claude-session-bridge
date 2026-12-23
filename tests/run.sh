@@ -1780,9 +1780,11 @@ test_stophook() {
     "$proj" "$twin" "$twin" > "$sb/README.md"
   post "$sb" 2026-01-01T000000Z__other__h1 other app
 
+  # CLAUDE_PID is emptied: the hook takes its own as a fallback for "this session", and the
+  # suite may run inside a Claude Code session, or inside one of the watchers below.
   hook() { # $1=cwd $2=stop_hook_active -> hook stdout
     printf '{"session_id":"s","cwd":"%s","stop_hook_active":%s}' "$1" "$2" |
-      TMPDIR="$tdir" SESSION_BRIDGE_DIR="$sb" bash "$WATCHER" --stop-hook 2>/dev/null
+      CLAUDE_PID= TMPDIR="$tdir" SESSION_BRIDGE_DIR="$sb" bash "$WATCHER" --stop-hook 2>/dev/null
   }
 
   local out
@@ -1826,11 +1828,12 @@ test_stophook() {
   if grep -q 'h2' "$r/out"; then ok "... the watcher delivered and ended (--once)"; else bad "... the watcher delivered and ended" "[$(cat "$r/out")]"; fi
   if ! ls "$tdir"/watch-bridge-alive-app-* >/dev/null 2>&1; then ok "... and its exit removed the sign of life"
   else bad "... and its exit removed the sign of life" "$(ls "$tdir")"; fi
-  # The sign of life has three lines: the msys pid for the hook, then the shell and the
-  # script as Windows pids for readers without /proc (`close-cc-sessions.ps1`). Where msys
-  # is not underneath (Linux) both values stay empty -- the lines are there all the same.
-  assert_eq "sign of life: three lines -- pid, shell=, script=" "3 shell= script=" \
-    "$(wc -l < "$r/alive" | tr -d ' ') $(sed -n '2p' "$r/alive" | grep -o '^shell=') $(sed -n '3p' "$r/alive" | grep -o '^script=')"
+  # The sign of life has four lines: the msys pid for the hook, then the shell and the
+  # script as Windows pids for readers without /proc (`close-cc-sessions.ps1`), then the
+  # session from CLAUDE_PID. Where msys is not underneath (Linux) shell and script stay
+  # empty, as does claude= without the variable -- the lines are there all the same.
+  assert_eq "sign of life: four lines -- pid, shell=, script=, claude=" "4 shell= script= claude=" \
+    "$(wc -l < "$r/alive" | tr -d ' ') $(sed -n '2p' "$r/alive" | grep -o '^shell=') $(sed -n '3p' "$r/alive" | grep -o '^script=') $(sed -n '4p' "$r/alive" | grep -o '^claude=')"
   if [[ -s "$r/alivewin" ]]; then
     assert_eq "sign of life: script= is the Windows pid of the watcher" "script=$(cat "$r/alivewin")" "$(sed -n '3p' "$r/alive")"
     if sed -n '2p' "$r/alive" | grep -qE '^shell=[0-9]+$'; then ok "sign of life: shell= names a Windows pid"
@@ -1882,6 +1885,44 @@ test_stophook() {
   if grep -q '"decision":"block"' <<<"$out"; then ok "a living PID that is not this id's watcher: still blocks"
   else bad "a living PID that is not this id's watcher: still blocks" "[$out]"; fi
   rm -f "$f"
+
+  # A living watcher of a session that ENDED must not reassure the hook either. Windows does
+  # not end a process's children with it, so the watcher of a closed session can outlive it
+  # in the same folder; a new session that forgot its first arm then stayed undelivered,
+  # silently. The watcher names its session in `CLAUDE_PID`, which Claude Code hands every
+  # command. A pid that cannot exist stands for the ended session: on Windows no pid is odd,
+  # on Linux a reaped child. The living one is this shell.
+  local deadc livec
+  if [[ -r /proc/$$/winpid ]]; then deadc=999999; read -r livec < "/proc/$$/winpid"
+  else ( : ) & deadc=$!; wait "$deadc"; livec=$$; fi
+  local cfg2="$r/cfg2"; mkdir -p "$cfg2/sessions"
+  printf '{"pid":%s,"sessionId":"dead-1","cwd":"%s","status":"busy"}' "$deadc" "$proj" > "$cfg2/sessions/$deadc.json"
+  ( export TMPDIR="$tdir" SESSION_BRIDGE_DIR="$sb" WATCH_BRIDGE_NO_REAP=1 WATCH_BRIDGE_START_WINDOW=0 CLAUDE_PID="$deadc"
+    bash "$WATCHER" app 1 --once > "$r/out3" 2> "$r/err3" & local pid=$!
+    sleep 3
+    cat "$tdir"/watch-bridge-alive-app-* > "$r/alive3" 2>/dev/null
+    printf '%s' "$(hook "$proj" false)" > "$r/deadsess"
+    printf '{"session_id":"dead-1","cwd":"%s","stop_hook_active":false}' "$proj" |
+      CLAUDE_PID= TMPDIR="$tdir" SESSION_BRIDGE_DIR="$sb" CLAUDE_CONFIG_DIR="$cfg2" bash "$WATCHER" --stop-hook > "$r/ownsess" 2>/dev/null
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ) >/dev/null 2>&1
+  rm -f "$tdir"/watch-bridge-alive-app-* "$tdir"/watch-bridge-arming-app-*
+  assert_eq "sign of life: claude= names the session from CLAUDE_PID" "claude=$deadc" "$(sed -n '4p' "$r/alive3")"
+  if grep -q '"decision":"block"' "$r/deadsess" && grep -q -- "watch-bridge.sh app --once" "$r/deadsess"; then
+    ok "a living watcher of a session that ended: the hook blocks with the arm command"
+  else bad "a living watcher of a session that ended: the hook blocks" "hook=[$(cat "$r/deadsess")] alive=[$(cat "$r/alive3")] err=[$(cat "$r/err3")]"; fi
+  # The same watcher seen from the session it names (the registry entry carries that pid):
+  # it is this session's own watcher, and no liveness check is asked at all.
+  if [[ -f "$r/ownsess" && ! -s "$r/ownsess" ]]; then ok "... seen from the session it names: silent (its own watcher)"
+  else bad "... seen from the session it names: silent" "[$(cat "$r/ownsess" 2>&1)]"; fi
+  ( export TMPDIR="$tdir" SESSION_BRIDGE_DIR="$sb" WATCH_BRIDGE_NO_REAP=1 WATCH_BRIDGE_START_WINDOW=0 CLAUDE_PID="$livec"
+    bash "$WATCHER" app 1 --once > "$r/out4" 2> "$r/err4" & local pid=$!
+    sleep 3
+    printf '%s' "$(hook "$proj" false)" > "$r/livesess"
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ) >/dev/null 2>&1
+  rm -f "$tdir"/watch-bridge-alive-app-* "$tdir"/watch-bridge-arming-app-*
+  if [[ -f "$r/livesess" && ! -s "$r/livesess" ]]; then
+    ok "a living watcher of another LIVE session: silent (two live sessions are a case for --status)"
+  else bad "a living watcher of another live session: silent" "[$(cat "$r/livesess" 2>&1)] err=[$(cat "$r/err4")]"; fi
 
   # A shared checkout names its id in `.session-id`; that wins over the README path.
   printf 'other-id\n' > "$twin/.session-id"
@@ -3087,6 +3128,23 @@ STUB
     ok "shell plus script is still delivering and covered"
   else bad "shell plus script is still delivering and covered" "$out"; fi
 
+  # --sessions reads the whole registry in ONE awk (it used to start about 14 processes per
+  # entry). Each rule of the old loop gets a file of its own, and the stub's claudepid 4242 is
+  # the only live session, so the liveness filter is on. The files are read in name order.
+  local reg3="$TMPROOT/cfg3.$RANDOM" sx3
+  mkdir -p "$reg3/sessions"
+  write_session "$reg3" 4242 '\\REPOS\\App\\' 'Upper Backslash' a     # normalised to /repos/app
+  write_session "$reg3" 777 '/repos/mail' 'Dead Pid' b                 # pid not alive: left out
+  printf '{"sessionId":"t","cwd":"/repos/mail","name":"No Pid"}\n' > "$reg3/sessions/c.json"
+  : > "$reg3/sessions/d.json"                                          # empty file: nothing, and
+  printf '{"pid":4242,"cwd":"/repos/mail"}' > "$reg3/sessions/e.json"  # no newline, no name/status
+  printf '{"pid":4242,"sessionId":"t","name":"No Cwd","status":"busy"}\n' > "$reg3/sessions/f.json"
+  write_session "$reg3" 4242 '/repos//elsewhere/' 'Outside' g          # no README row: '-'
+  sx3="$(PATH="$sbin:$PATH" WATCH_BRIDGE_INV_TTL=0 CLAUDE_CONFIG_DIR="$reg3" bash "$WATCHER" --sessions 2>/dev/null)"
+  assert_eq "--sessions: one pass over the registry keeps every rule of the per-file loop" \
+    "$(printf '%s\n' 'app|Upper Backslash|4242|shell|/repos/app' 'mail|?|4242|?|/repos/mail' '-|Outside|4242|shell|/repos/elsewhere')" \
+    "$sx3"
+
   CLAUDE_CONFIG_DIR="$reg" bash "$WATCHER" --status >/dev/null 2>&1
   assert_eq "--status still exits 0 with the coverage check in place" "0" "$?"
   unset SESSION_BRIDGE_DIR
@@ -4287,6 +4345,76 @@ STUB
   if printf '%s\n' "$out" | grep -qE '^shared +602 .*ORPHANED'; then ok "stdin wrapper: a script without an msys parent stays ORPHANED"
   else bad "stdin wrapper: a script without an msys parent stays ORPHANED" "$out"; fi
 
+  # --- the watcher names its session: CLAUDE_PID ------------------------------------
+  # Claude Code hands every command its own pid as CLAUDE_PID, and the watcher inherits it.
+  # If the inventory knows that claude.exe alive and not younger than the script, and the
+  # msys shell lives, the script delivers -- without the chain. Every case below has a chain
+  # that does NOT stand (it ends at claude.exe 40, which is not alive; 41 is), so only the new
+  # way can make them deliver. 9101/601 is the shell, 9102/602 the script.
+  mkenv() { local d="$W/proc/$1"; shift; : > "$d/environ"; local a; for a in "$@"; do printf '%s\0' "$a" >> "$d/environ"; done; }
+  rm -rf "$W/proc"; mkdir -p "$W/proc"
+  mkproc 9101 601 1    bash -c '(( BASH_VERSINFO[0] * 100 )) && read -r -N 5 x'
+  mkproc 9102 602 9101 bash /x/watch-bridge.sh shared --once
+  mkenv 9102 PATH=/usr/bin CLAUDE_PID=41 HOME=/h
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then ok "CLAUDE_PID: a live session named by the script makes it deliver, without the chain"
+  else bad "CLAUDE_PID: a live session named by the script makes it deliver, without the chain" "$out"; fi
+  assert_eq "CLAUDE_PID: ... in exactly one row" "1" "$(printf '%s\n' "$out" | grep -c '^shared ')"
+  : > "$log"
+  out="$(arm_as shared)"
+  if printf '%s\n' "$out" | grep -q 'already delivering (PID 602)'; then ok "CLAUDE_PID arm: the next arm steps aside for it"
+  else bad "CLAUDE_PID arm: the next arm steps aside for it" "$out"; fi
+  assert_eq "CLAUDE_PID arm: ... and ends nothing" "" "$(cat "$log")"
+
+  # A wrapper that HAS a row of its own, but whose chain the inventory saw broken (0): the
+  # live session raises that row instead of adding a second one with the same pid.
+  mk_stub "$inv_std"$'\nwrapper|shared|601|401|0|09-01 10:05\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then ok "CLAUDE_PID: a wrapper row below no claude.exe is raised by the live session"
+  else bad "CLAUDE_PID: a wrapper row below no claude.exe is raised by the live session" "$out"; fi
+  if printf '%s\n' "$out" | grep -qE 'DOUBLE|REMNANT|ORPHANED'; then bad "CLAUDE_PID: ... and it is neither doubled nor a remnant" "$out"
+  else ok "CLAUDE_PID: ... and it is neither doubled nor a remnant"; fi
+
+  # Controls: each time one condition fails, the old rule decides -- here a remnant.
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|41|100|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "CLAUDE_PID control: a session younger than the script (reused pid) does not count"
+  else bad "CLAUDE_PID control: a session younger than the script (reused pid) does not count" "$out"; fi
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|43|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "CLAUDE_PID control: a session that is not alive does not count"
+  else bad "CLAUDE_PID control: a session that is not alive does not count" "$out"; fi
+  mkenv 9102 PATH=/usr/bin CLAUDE_PID=4x1 HOME=/h
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "CLAUDE_PID control: a value that is not a number does not count"
+  else bad "CLAUDE_PID control: a value that is not a number does not count" "$out"; fi
+  mkenv 9102 PATH=/usr/bin NOT_CLAUDE_PID=41 HOME=/h
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "CLAUDE_PID control: only the exact name counts"
+  else bad "CLAUDE_PID control: only the exact name counts" "$out"; fi
+  mkenv 9102 PATH=/usr/bin CLAUDE_PID=41 HOME=/h
+  out="$(WATCH_BRIDGE_PROC=0 wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*REMNANT'; then ok "CLAUDE_PID control: without /proc it is a remnant as before"
+  else bad "CLAUDE_PID control: without /proc it is a remnant as before" "$out"; fi
+  # An id-less arm as the shell stays with `resolve_unknown_arms`, the variable or not.
+  mkproc 9103 603 9101 bash /x/watch-bridge.sh other
+  mk_stub "$inv_std"$'\n'"$chain"$'\nunknown|600|601|401|1|09-01 10:05\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -q 'without a determinable session id' &&
+     ! printf '%s\n' "$out" | grep -qE '^shared +602 .*delivering'; then
+    ok "CLAUDE_PID: an id-less arm as the shell stays reported, nothing is invented"
+  else bad "CLAUDE_PID: an id-less arm as the shell stays reported, nothing is invented" "$out"; fi
+  rm -rf "$W/proc/9103"
+  # The shell is gone: the harness has ended the task, even though the session lives.
+  mkproc 9102 602 1 bash /x/watch-bridge.sh shared --once
+  mkenv 9102 PATH=/usr/bin CLAUDE_PID=41 HOME=/h
+  mk_stub "$inv_std"$'\n'"$chain"$'\nclaudepid|-|41|5000|0|'
+  out="$(WATCH_BRIDGE_PROC="$W/proc" wb --status shared)"
+  if printf '%s\n' "$out" | grep -qE '^shared +602 .*ORPHANED'; then ok "CLAUDE_PID: without an msys parent the script stays ORPHANED, the live session notwithstanding"
+  else bad "CLAUDE_PID: without an msys parent the script stays ORPHANED" "$out"; fi
+
   # PowerShell half: the id classification itself, against a synthetic process table.
   if ! has_inventory; then
     printf '  skip no PowerShell -- the id classification cannot be exercised here\n'
@@ -4382,6 +4510,7 @@ function Tab([int]$shellAge = 100, [int]$starterAge = 100, [int]$starterParent =
     $b = @{}
     function P($id, $par, $name, $age) { $b[[int]$id] = [pscustomobject]@{ ProcessId = $id; ParentProcessId = $par; Name = $name; CreationDate = $t.AddSeconds(-$age) } }
     P 40 1 'claude.exe' 500; P 41 1 'explorer.exe' 500; P 45 40 'claude.exe' 400; P 46 40 'cmd.exe' 450
+    P 47 1 'claude.exe' 50
     P 600 $starterParent 'bash.exe' $starterAge; P 601 600 'bash.exe' $shellAge; P 602 9999 'bash.exe' 99
     return $b
 }
@@ -4403,13 +4532,23 @@ Sign 'watch-bridge-alive-app-123' $good;                          Case 'a chain 
 Sign 'watch-bridge-alive-app-123' $good;                          Case 'a chain through a foreign process: no' $false (Tab -starterParent 46)
 Sign 'watch-bridge-alive-app-123' "2786823`nshell=45`nscript=602`n"; Case 'the shell is no bash.exe: no' $false (Tab)
 Sign 'watch-bridge-alive-app-123' "2786823`nshell=777`nscript=602`n"; Case 'the shell is not alive: no' $false (Tab)
+# claude=<pid>: the session named by the watcher. Each case has a chain that does NOT stand
+# (the starter hangs below explorer.exe 41), so only the fourth line can say yes. 47 is a
+# claude.exe younger than the script (age 50 against 99: a reused pid).
+$ses = "2786823`nshell=601`nscript=602`nclaude=40`n"
+Sign 'watch-bridge-alive-app-123' $ses;                           Case 'claude=: a live session without the chain: the session is alive' $true (Tab -starterParent 41)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=601`nscript=602`nclaude=777`n"; Case 'claude=: a session that is not alive: no' $false (Tab -starterParent 41)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=601`nscript=602`nclaude=46`n";  Case 'claude=: a process that is no claude.exe: no' $false (Tab -starterParent 41)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=601`nscript=602`nclaude=47`n";  Case 'claude=: a claude.exe younger than the script: no' $false (Tab -starterParent 41)
+Sign 'watch-bridge-alive-app-123' $ses;                           Case 'claude=: a shell younger than the script: no' $false (Tab -starterParent 41 -shellAge 50)
+Sign 'watch-bridge-alive-app-123' "2786823`nshell=777`nscript=602`nclaude=40`n";  Case 'claude=: a shell that is not alive: no' $false (Tab -starterParent 41)
 PS1
   mkdir -p "$W/fixtmp"
   out="$( CLOSEPS="$(cygpath -w "$closeps" 2>/dev/null || printf '%s' "$closeps")" \
           FIXTMP="$(cygpath -w "$W/fixtmp" 2>/dev/null || printf '%s' "$W/fixtmp")" \
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
             -File "$(cygpath -w "$W/shellfix.ps1" 2>/dev/null || printf '%s' "$W/shellfix.ps1")" 2>&1 | tr -d '\r' )"
-  assert_eq "watcher line: all twelve cases of the shell check ran" "12" "$(printf '%s\n' "$out" | grep -cE '^(OK|BAD) ')"
+  assert_eq "watcher line: all eighteen cases of the shell check ran" "18" "$(printf '%s\n' "$out" | grep -cE '^(OK|BAD) ')"
   local line
   while IFS= read -r line; do
     case "$line" in

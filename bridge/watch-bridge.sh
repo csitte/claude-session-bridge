@@ -1110,20 +1110,57 @@ mark_script_readers() {
   # the next arm to be ended. An edge counts only if the parent is not younger than the child
   # (Windows reuses pids); for claude.exe only when the inventory names its age (0 = unknown,
   # then the edge counts as it does for the other wrappers).
-  local urteil pw x p n kette
+  #
+  # --- First way: the watcher names its session itself -----------------------------------
+  # Before the chain, `CLAUDE_PID` is read from the environment of the script
+  # (`claude_pid_of`). If it names a claude.exe that is alive and not younger than the script,
+  # that session reads it: `L`, whatever form the wrapper has. The chain above is the fallback
+  # for watchers without the variable. A live msys shell is required as well: without one
+  # (parent 1) it stays `V` -- if the shell is gone, the harness has ended the task and no
+  # longer reads, even while its session lives. The same rule, in the same order, is in
+  # `close-cc-sessions.ps1` (`Test-ShellUnderClaude`): shell alive, session alive, neither
+  # younger than the script. Whoever changes it changes both.
+  # One direction is left out on purpose: if the named session is DEAD, the old rule
+  # decides, not this way. `V` hands the watcher to the next arm to be ended, and the
+  # variable could also come from a terminal that a session once opened.
+  local urteil pw x p n kette cp e i
   local -a extra=()
-  for line in "${lines[@]}"; do
-    if [[ "$line" != script\|* ]]; then printf '%s\n' "$line"; continue; fi
+  local -A hebe=()        # shells whose existing `wrapper` row is raised to 1
+  # Two passes: the verdicts first (they may raise a shell whose row comes BEFORE the script
+  # in the inventory), then the output in the old order.
+  for i in "${!lines[@]}"; do
+    line=${lines[$i]}
+    [[ "$line" == script\|* ]] || continue
     IFS='|' read -r kind id pid age under started <<< "$line"
     urteil=0
     mp=${msys_of[$pid]:-}
     if [[ -n "$mp" ]]; then
       pp=${ppid_of[$mp]:-}
+      # Inline instead of `claude_pid_of`: a `$(...)` per script costs a process.
+      cp=""
+      if [[ ${#calter[@]} -gt 0 && -r "$proc/$mp/environ" ]]; then
+        while IFS= read -r -d '' e; do
+          [[ "$e" == CLAUDE_PID=* ]] && { cp=${e#CLAUDE_PID=}; break; }
+        done < "$proc/$mp/environ" 2>/dev/null
+        [[ "$cp" =~ ^[0-9]+$ ]] || cp=""
+      fi
       if [[ "$pp" =~ ^[0-9]+$ && "$pp" -le 1 ]]; then
         urteil=V
       elif [[ -n "$pp" ]]; then
         pw=${win_of[$pp]:-}
-        if [[ -n "$pw" && -n "${wunder[$pw]+x}" ]]; then
+        if [[ -n "$pw" && -z "${unk[$pw]+x}" && -n "$cp" && -n "${calter[$cp]+x}" ]] &&
+           [[ "${calter[$cp]}" -eq 0 || "${calter[$cp]}" -ge "${age:-0}" ]]; then
+          urteil=L
+          # The shell needs a `wrapper` row below claude.exe, or `delivery_state` does not
+          # count the script as delivering. If it has one already, that row is raised
+          # instead of doubled; a second row with the same pid would look like two arms.
+          if [[ -n "${wunder[$pw]+x}" ]]; then
+            [[ "${wunder[$pw]}" == 1 ]] || hebe[$pw]=1
+          else
+            extra+=("wrapper|$id|$pw|${walter[$pw]:-${age:-0}}|1|$started")
+          fi
+          wunder[$pw]=1
+        elif [[ -n "$pw" && -n "${wunder[$pw]+x}" ]]; then
           if [[ "${wunder[$pw]}" == 1 ]]; then urteil=L; else urteil=V; fi
         elif [[ -n "$pw" && -z "${unk[$pw]+x}" && -n "${wpar[$pw]+x}" ]]; then
           x=$pw; n=0; kette=0
@@ -1144,7 +1181,16 @@ mark_script_readers() {
         fi
       fi
     fi
-    printf 'script|%s|%s|%s|%s|%s\n' "$id" "$pid" "$age" "$urteil" "$started"
+    lines[$i]="script|$id|$pid|$age|$urteil|$started"
+  done
+  for line in "${lines[@]}"; do
+    if [[ ${#hebe[@]} -gt 0 && "$line" == wrapper\|* ]]; then
+      IFS='|' read -r kind id pid age under started <<< "$line"
+      if [[ -n "${hebe[$pid]+x}" ]]; then
+        printf 'wrapper|%s|%s|%s|1|%s\n' "$id" "$pid" "$age" "$started"; continue
+      fi
+    fi
+    printf '%s\n' "$line"
   done
   [[ ${#extra[@]} -gt 0 ]] && printf '%s\n' "${extra[@]}"
   return 0
@@ -1630,35 +1676,60 @@ session_inventory() {
   local map; map="$(readme_pathmap "$br/README.md")"
   [[ -n "$map" ]] || return 0
   local pids; pids="$(live_claude_pids)"
+  local -a files=("$dir"/*.json)
+  [[ -f "${files[0]}" ]] || return 0
 
-  local f name pid cwd st id
-  for f in "$dir"/*.json; do
-    [[ -f "$f" ]] || continue
-    pid=$(grep -oE '"pid":[0-9]+' "$f" | head -1 | cut -d: -f2)
-    [[ -n "$pid" ]] || continue
-    # A stale entry must not raise a false alarm.
-    [[ -n "$pids" ]] && { grep -qx "$pid" <<<"$pids" || continue; }
-    cwd=$(grep -oE '"cwd":"[^"]*"' "$f" | head -1 | cut -d'"' -f4 | path_norm)
-    [[ -n "$cwd" ]] || continue
-    # DO NOT GUESS. This used to be `{print $1; exit}` -- the first hit won. When two ids
-    # claim the same path that was a silent wrong answer, and the coverage report is built on
-    # it. Same line as for arms whose id cannot be determined: report, never guess. The report
-    # happens in `--status` (`pathmap_dups`); here the entry is simply skipped, because an
-    # inventory that states something it does not know is worse than one that is short.
-    local ids
-    ids=$(awk -F'\t' -v c="$cwd" '$2==c{print $1}' <<<"$map" | sort -u)
-    if [[ -z "$ids" ]]; then
-      (( alle )) || continue; id="-"
-    elif [[ $(printf '%s\n' "$ids" | wc -l) -ne 1 ]]; then
-      (( alle )) || continue; id="!"
-    else
-      id="$ids"
-    fi
-    name=$(grep -oE '"name":"[^"]*"' "$f" | head -1 | cut -d'"' -f4)
-    st=$(grep -oE '"status":"[^"]*"' "$f" | head -1 | cut -d'"' -f4)
-    if (( alle )); then echo "$id|${name:-?}|$pid|${st:-?}|$cwd"
-    else echo "$id|${name:-?}|$pid|${st:-?}"; fi
-  done
+  # ONE awk over all entries. The loop this replaces started about 14 processes per entry
+  # (grep, head, cut, path_norm with awk/tr/tr/sed, awk, sort, wc ...); on Windows with 16
+  # running sessions that was 10.4 of 13 seconds of a `--status`, measured with a time
+  # profile (`bash -x`, PS4 with EPOCHREALTIME). The rules are the same, field by field:
+  #   - the first `"pid":<number>`; no pid, no entry;
+  #   - a stale entry (pid not alive) must not raise a false alarm; without a list of live
+  #     pids (no inventory) nothing is filtered;
+  #   - `cwd` as in `path_norm`: backslash to slash, lower case, no CR, repeated slashes
+  #     squeezed, no trailing slash; no cwd, no entry;
+  #   - DO NOT GUESS. This used to be `{print $1; exit}` -- the first hit won. When two ids
+  #     claim the same path that was a silent wrong answer, and the coverage report is built
+  #     on it. Same line as for arms whose id cannot be determined: report, never guess. The
+  #     report happens in `--status` (`pathmap_dups`); here the entry is skipped, with
+  #     `--alle` named as `!`; a path without an id is `-`;
+  #   - `name` and `status` as the first hit, `?` when missing.
+  awk -v alle="$alle" -v pids="$pids" -v map="$map" '
+    function feld(t, k,   r) {
+      if (!match(t, "\"" k "\":\"[^\"]*\"")) return ""
+      r = substr(t, RSTART, RLENGTH); sub("^\"" k "\":\"", "", r); sub(/"$/, "", r); return r
+    }
+    function eintrag(t,   pid, cwd, n, id, name, st) {
+      if (!match(t, /"pid":[0-9]+/)) return
+      pid = substr(t, RSTART + 6, RLENGTH - 6)
+      if (filtern && !(pid in lebt)) return
+      cwd = feld(t, "cwd")
+      gsub(/\\/, "/", cwd); cwd = tolower(cwd); gsub(/\r/, "", cwd)
+      gsub(/\/+/, "/", cwd); sub(/\/$/, "", cwd)
+      if (cwd == "") return
+      n = (cwd in zahl) ? zahl[cwd] : 0
+      if (n == 0)      { if (!alle) return; id = "-" }
+      else if (n > 1)  { if (!alle) return; id = "!" }
+      else id = ids[cwd]
+      name = feld(t, "name"); if (name == "") name = "?"
+      st = feld(t, "status"); if (st == "") st = "?"
+      if (alle) print id "|" name "|" pid "|" st "|" cwd
+      else      print id "|" name "|" pid "|" st
+    }
+    BEGIN {
+      k = split(pids, P, "\n"); filtern = 0
+      for (i = 1; i <= k; i++) if (P[i] != "") { lebt[P[i]] = 1; filtern = 1 }
+      k = split(map, M, "\n")
+      for (i = 1; i <= k; i++) {
+        if (split(M[i], f, "\t") < 2 || f[2] == "") continue
+        if ((f[2] SUBSEP f[1]) in schon) continue
+        schon[f[2] SUBSEP f[1]] = 1; zahl[f[2]]++; ids[f[2]] = f[1]
+      }
+    }
+    FNR == 1 && NR > 1 { eintrag(text); text = "" }
+    { text = text $0 }
+    END { if (NR > 0) eintrag(text) }
+  ' "${files[@]}"
 }
 
 # $1 = filter id (empty = all), $2 = covered ids (space-separated),
@@ -2534,20 +2605,24 @@ arming_path() { # $1 = id, $2 = bridge
 # and every re-arm would step aside again. The inventory yields the Windows PID; the hook
 # checks the msys PID (`kill -0`, /proc), so translate here.
 alive_adopt() { # $1 = Windows PID of the delivering script
-  local b d
+  local b d w
   b="$(resolve_bridge 2>/dev/null; printf '%s' "$bridge")"
   [[ -n "$b" && -n "${1:-}" ]] || return 0
+  # `read` instead of `$(cat ...)`: one process per /proc entry cost seconds on Windows with
+  # 137 entries (the same measurement as in `session_inventory`).
   for d in /proc/[0-9]*; do
-    [[ "$(cat "$d/winpid" 2>/dev/null)" == "$1" ]] || continue
+    w=""; { read -r w < "$d/winpid"; } 2>/dev/null
+    [[ "$w" == "$1" ]] || continue
     alive_write "${d#/proc/}" "$(alive_path "$me" "$b")"
     return 0
   done
   return 0
 }
-# The sign of life, three lines:
-#   <msys pid of the script>    read by the Stop hook, and only this one (`head -1`)
+# The sign of life, four lines:
+#   <msys pid of the script>    read by the Stop hook as the first line (`head -1`)
 #   shell=<Windows pid>         the msys shell of the script, its parent in /proc
 #   script=<Windows pid>        the script itself
+#   claude=<Windows pid>        the session that started it (`claude_pid_of`)
 # Lines two and three are for readers WITHOUT /proc, such as `close-cc-sessions.ps1`
 # (PowerShell). They have to know whether a live session reads what the script reports, and
 # used to look for `watch-bridge.sh` in the command line of the wrapper. Since Claude Code
@@ -2556,13 +2631,55 @@ alive_adopt() { # $1 = Windows PID of the delivering script
 # which shell it hangs on; whether that one stands below a live claude.exe, the reader checks
 # against its own process table. Without /proc (Linux, CI) both values stay empty, and the
 # reader falls back to the old rule.
+#
+# The fourth line: readers without /proc check it first; the chain through the shell is only
+# the fallback (`claude_pid_of`).
 alive_write() { # $1 = msys pid of the script, $2 = file
-  local s="" pp="" h=""
+  local s="" pp="" h="" c=""
   { read -r s < "/proc/$1/winpid"; } 2>/dev/null
   { read -r pp < "/proc/$1/ppid"; } 2>/dev/null
   if [[ "$pp" =~ ^[0-9]+$ && "$pp" -gt 1 ]]; then { read -r h < "/proc/$pp/winpid"; } 2>/dev/null; fi
-  printf '%s\nshell=%s\nscript=%s\n' "$1" "$h" "$s" > "$2" 2>/dev/null
+  c="$(claude_pid_of "$1" /proc)"
+  printf '%s\nshell=%s\nscript=%s\nclaude=%s\n' "$1" "$h" "$s" "$c" > "$2" 2>/dev/null
   return 0
+}
+
+# --- Which session started this process? -------------------------------------------------
+# Claude Code hands every command of its Bash tool its own pid: `CLAUDE_PID`, a Windows pid,
+# equal to the field `pid` in the session's registry entry (measured on a live session: the
+# same number in both, and in the environment of its running watcher). A watcher inherits
+# it. So it answers "which session reads me?" itself, and no reader has to walk the process
+# chain script -> shell -> starter -> claude.exe. That chain changed its form three times,
+# and each time our tools took delivering watchers for remnants.
+#
+# The environment of the PROCESS is read, not our own: an arm that steps aside writes the
+# sign of life for its predecessor (`alive_adopt`), which may come from another session.
+# Only digits count; without a value the output stays empty and every reader takes the old
+# way. That is on purpose: whether the harness keeps setting the variable is not up to this
+# script.
+# $2 is the /proc root: `mark_script_readers` passes WATCH_BRIDGE_PROC through (tests),
+# `alive_write` and the Stop hook always ask the real /proc.
+claude_pid_of() { # $1 = msys pid, $2 = /proc root -> Windows pid of the session, or nothing
+  local proc="${2:-/proc}" e v=""
+  [[ "$proc" != 0 && -r "$proc/$1/environ" ]] || return 0
+  while IFS= read -r -d '' e; do
+    [[ "$e" == CLAUDE_PID=* ]] && { v=${e#CLAUDE_PID=}; break; }
+  done < "$proc/$1/environ" 2>/dev/null
+  [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$v"
+  return 0
+}
+
+# Is the session with this pid alive? For the Stop hook, which has no process inventory.
+# Under msys the pid is a Windows pid that `kill` only knows with `-W` (0.04 s measured). If
+# `kill` says no, `ps -W` is asked (0.25 s): `kill` also fails on a process it may not open,
+# and that would otherwise make a live session dead. On Linux (test suite) the pid itself.
+claude_lebt() { # $1 = pid from CLAUDE_PID
+  if [[ -r /proc/$$/winpid ]]; then
+    /usr/bin/kill -0 -W "$1" 2>/dev/null && return 0
+    ps -W 2>/dev/null | awk -v p="$1" '$4==p {f=1} END {exit !f}'
+  else
+    kill -0 "$1" 2>/dev/null
+  fi
 }
 
 # --- Stop hook: no arm, no end of the answer -------------------------------------------------
@@ -2595,16 +2712,35 @@ hook_field() { # $1 = field name, $2 = JSON -> string value, backslashes unescap
   printf '%s' "${v//\\\\/\\}"
 }
 
+#
+# A living watcher counts only while its session lives. Before, ANY living watcher of the id
+# reassured the hook -- also the remnant of a session that ended in the same folder (Windows
+# does not end a process's children with it). A new session that forgot its first arm then
+# stayed without delivery, silently, which is exactly the case the hook exists for. The hook
+# asks `CLAUDE_PID` from the watcher's environment (`claude_pid_of`): if it is this session
+# (field `pid` in the registry entry), all is well without starting a process. Otherwise, and
+# only then, `claude_lebt`. A watcher without `CLAUDE_PID` (started by hand, or the harness
+# no longer sets the variable) counts as before: silent in doubt. So does one whose foreign
+# session lives -- two live sessions with one id are a case for `--status`, and a hook that
+# demands an arm after every answer that immediately steps aside would hold the session.
 stop_hook() {
-  local in cwd sid reg u key ids id f pid self reason
+  local in cwd sid reg u key ids id f pid self reason mine="" cp
   in="$(cat)"
   [[ "$in" =~ \"stop_hook_active\"[[:space:]]*:[[:space:]]*true ]] && return 0
   cwd=""
   sid="$(hook_field session_id "$in")"
   if [[ "$sid" =~ ^[0-9a-f-]+$ ]]; then
     reg="$(grep -lF "\"sessionId\":\"$sid\"" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json 2>/dev/null | head -1)"
-    [[ -n "$reg" ]] && cwd="$(hook_field cwd "$(cat "$reg" 2>/dev/null)")"
+    if [[ -n "$reg" ]]; then
+      local regtext; regtext="$(cat "$reg" 2>/dev/null)"
+      cwd="$(hook_field cwd "$regtext")"
+      [[ "$regtext" =~ \"pid\":([0-9]+) ]] && mine=${BASH_REMATCH[1]}
+    fi
   fi
+  # Our own variable as a fallback: the hook is a child of the same claude.exe. It only saves
+  # the `kill` when the registry entry is missing; a wrong value costs nothing, because the
+  # liveness check comes after it.
+  [[ -z "$mine" && "${CLAUDE_PID:-}" =~ ^[0-9]+$ ]] && mine=$CLAUDE_PID
   [[ -n "$cwd" ]] || cwd="$(hook_field cwd "$in")"
   [[ -n "$cwd" ]] || return 0
   bridge="$(resolve_bridge 2>/dev/null; printf '%s' "$bridge")"
@@ -2623,7 +2759,10 @@ stop_hook() {
     pid="$(head -1 "$f" 2>/dev/null | tr -cd '0-9')"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null &&
        tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -qE "watch-bridge\.sh ${id//./\\.}( |$)"; then
-      return 0
+      cp="$(claude_pid_of "$pid" /proc)"
+      [[ -z "$cp" || "$cp" == "$mine" ]] && return 0
+      claude_lebt "$cp" && return 0
+      # The watcher of a session that ended: nobody reads what it reports.
     fi
   done
   self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })"

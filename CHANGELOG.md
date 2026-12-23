@@ -15,6 +15,14 @@ commit it names will say why.
 ## Unreleased
 
 ### Changed
+- **A watcher names its session.** Claude Code passes `CLAUDE_PID` to every Bash tool call;
+  the watcher inherits it. `--status`, the arm and `close-cc-sessions.ps1` take a live
+  `CLAUDE_PID` as proof that the session reads its watcher, before the process chain. The
+  sign of life gets a fourth line, `claude=<pid>`. A dead `CLAUDE_PID` falls back to the
+  old rule, so nothing new is marked orphaned. See `docs/watcher.md`.
+- **`--status` and `--sessions` about three times faster on Windows.** The session registry
+  is read in one awk instead of about 14 processes per entry (14 sessions: `--status` 13.6 s
+  to 3.9 s). Output unchanged.
 - **The launcher names the session that blocks a start.** `[running] app: ...` is now
   followed by `Blocked by session "<name>" (desktop app|terminal, pid N, since <time>),
   same folder|same name.` The session manager shows the same in its status bar. A desktop-app
@@ -47,6 +55,12 @@ commit it names will say why.
   without closing anything. See `docs/launcher.md`.
 
 ### Fixed
+- **`close-cc-sessions.ps1` refuses an unknown switch.** Without `[CmdletBinding()]` an
+  unknown switch was accepted silently and the script ran as usual, closing every Claude
+  window. It now exits 1 before anything happens (PowerShell 5.1 and 7). The test suite
+  starts the script only if it carries `[CmdletBinding()]` and declares `-SessionCheck`.
+- **The Stop hook is no longer reassured by a dead session's watcher.** A watcher for the
+  same id counts only if its `CLAUDE_PID` is this session or is still alive.
 - **A delivering watcher is no longer called a remnant when Claude Code hands its command
   over on stdin.** Claude Code (seen with 2.1.351) sometimes starts the shell of a Bash call
   ahead of time; `watch-bridge.sh` is then not in that shell's command line, which is what

@@ -196,6 +196,13 @@ function Resolve-ArmId([string]$cmd, [int]$claudePid, [hashtable]$cwdByPid) {
 #   - a chain of bash.exe leads from the shell to a claude.exe, and no parent is younger than
 #     its child.
 # A watcher of an older version writes line 1 only; the old rule applies to it.
+#
+# A shorter way comes first: the fourth line 'claude=<pid>' names the session that started the
+# watcher (from CLAUDE_PID, which Claude Code hands every command). If that is a live
+# claude.exe, not younger than the script, and the shell is alive (bash.exe, not younger than
+# the script), that session reads it -- without the chain upwards. The chain stays the
+# fallback for watchers without the line. The same rule is in watch-bridge.sh
+# (mark_script_readers); whoever changes it changes both.
 function Test-ShellUnderClaude($w, [string]$id, [hashtable]$byId) {
     $pattern = '^watch-bridge-alive-' + [regex]::Escape($id) + '-\d+$'
     $files   = @(Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter ('watch-bridge-alive-' + $id + '-*') -ErrorAction SilentlyContinue |
@@ -209,6 +216,10 @@ function Test-ShellUnderClaude($w, [string]$id, [hashtable]$byId) {
         if ([int]$Matches[1] -ne [int]$w.ProcessId) { continue }
         $h = $byId[$hp]
         if (-not $h -or $h.Name -ne 'bash.exe' -or $h.CreationDate -gt $w.CreationDate) { continue }
+        if ($text -match '(?m)^claude=(\d+)\s*$') {
+            $c = $byId[[int]$Matches[1]]
+            if ($c -and $c.Name -eq 'claude.exe' -and $c.CreationDate -le $w.CreationDate) { return $true }
+        }
         $x = $h; $n = 0
         while ($n -lt 6) {
             $e = $byId[[int]$x.ParentProcessId]
