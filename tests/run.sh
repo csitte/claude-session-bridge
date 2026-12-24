@@ -47,10 +47,23 @@ check_safety() {
     "$TMPROOT"*) : ;;
     *) echo "REFUSING: SESSION_BRIDGE_DIR points outside the temp dir" >&2; exit 2 ;;
   esac
+  case "${TMPDIR:-}" in
+    "$TMPROOT"*) : ;;
+    *) echo "REFUSING: TMPDIR points outside the temp dir" >&2; exit 2 ;;
+  esac
 }
 
 TMPROOT="$(mktemp -d)"
 trap 'rm -rf "$TMPROOT"' EXIT
+
+# Every watcher keeps its state in ${TMPDIR:-/tmp}: the mark, the alive file the stop hook and
+# the dashboard read, the arming file, the shared list of the one-pass scan. A case that does
+# not set TMPDIR itself used to write all of that into the REAL temp dir and leave it there --
+# 100 files from test ids `app` and `shared` piled up on one machine in two weeks, and one of
+# them put a session `app` that did not exist into a real `--status`. So the whole suite runs
+# with TMPDIR inside TMPROOT; the cases that need their own TMPDIR still set one.
+export TMPDIR="$TMPROOT/tmp"
+mkdir -p "$TMPDIR"
 
 # --------------------------------------------------------------------------
 # helpers

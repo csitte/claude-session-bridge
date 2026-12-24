@@ -55,6 +55,11 @@ commit it names will say why.
   without closing anything. See `docs/launcher.md`.
 
 ### Fixed
+- **The test suite no longer writes into the real temp dir.** A case that did not set
+  `TMPDIR` left the watcher's alive, arming and shared-list files of the test ids `app` and
+  `shared` in `/tmp`; one of them showed up as a session `app` in a real `--status`. The
+  suite now exports `TMPDIR` inside its own throwaway dir and refuses to run a case outside
+  it. Measured on the `watcher` part: 21 files left behind before, none after.
 - **`close-cc-sessions.ps1` refuses an unknown switch.** Without `[CmdletBinding()]` an
   unknown switch was accepted silently and the script ran as usual, closing every Claude
   window. It now exits 1 before anything happens (PowerShell 5.1 and 7). The test suite
